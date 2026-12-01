@@ -42,3 +42,18 @@ NV_RS_DRM_DRV_H := $(srctree)/include/drm/drm_drv.h
 ifeq ($(shell grep -Eq '(const[[:space:]]+)?char[[:space:]]+\*date;' $(NV_RS_DRM_DRV_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_DRIVER_DATE
 endif
+
+NV_RS_DMABUF_H := $(srctree)/include/linux/dma-buf.h
+ifeq ($(shell grep -q 'dma_buf_invalidate_mappings' $(NV_RS_DMABUF_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS
+endif
+ifeq ($(shell grep -q 'dma_buf_attach_revocable' $(NV_RS_DMABUF_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMABUF_ATTACH_REVOCABLE
+endif
+ifeq ($(shell grep -q 'enum dma_resv_usage' $(srctree)/include/linux/dma-resv.h 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMA_RESV_USAGE
+endif
+NV_RS_FS_H := $(srctree)/include/linux/fs.h
+ifeq ($(shell grep -q 'get_file_active' $(NV_RS_FS_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_GET_FILE_ACTIVE
+endif

@@ -74,6 +74,18 @@ extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len);
 extern int nv_rs_rmapi_gpu_release(void *node, u32 minor);
 extern u32 nv_rs_rmapi_register_fd(bool caller_registered, bool target_control,
                                    bool target_registered, bool same_file);
+struct nv_rs_dmabuf_resolved {
+    u32 gpu_minor;
+    u32 gpu_id;
+    u64 client_owner;
+    u64 bar1_offset;
+    u64 size;
+};
+extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_owner,
+                                             bool admin, u32 h_client,
+                                             u32 h_memory, u64 offset, u64 size,
+                                             struct nv_rs_dmabuf_resolved *out);
+extern bool nv_rs_rmapi_object_in_subtree(void *node, u32 h_client, u32 h_object, u32 h_root);
 extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool output);
 extern int nv_rs_rmapi_close(void *node, u64 owner);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
@@ -1248,6 +1260,9 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     struct nv_rs_rmapi_alloc *mapped_alloc;
     (void)inode;
     mutex_lock(&nv_rs_rmapi_lock);
+    /* Revoke this file's dma-bufs before nv_rs_rmapi_close frees their VRAM, under the lock
+     * exports are created under (see nv_rs_dmabuf_revoke_handle). */
+    nv_rs_dmabuf_revoke_owner(context->owner);
     nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
     if (context->gpu >= 0 &&
         nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
@@ -1369,62 +1384,215 @@ static int nv_rs_rmapi_set_numa_status(struct file *file, const u8 *top, size_t 
 
 /* NV_ESC_EXPORT_TO_DMABUF_FD (0xd9): stock-ABI dma-buf export backed by BAR1 P2PDMA.
  * Layout verified against stock 580.178.04 nv_ioctl_export_to_dma_buf_fd_t (2608 bytes):
- *   off 0:    s32 fd (OUT)
+ *   off 0:    s32 fd (IN/OUT: OUT when index==0, IN when index>0)
+ *   off 4:    u32 hClient (IN)
+ *   off 8:    u32 totalObjects (IN)
+ *   off 12:   u32 numObjects (IN, 1..=128)
+ *   off 16:   u32 index (IN, starting object index for batched >128 exports)
  *   off 24:   u64 totalSize (IN)
+ *   off 32:   u8  mappingType (IN: 0=DEFAULT, 1=FORCE_PCIE)
+ *   off 33:   u8  bAllowMmap (IN)
+ *   off 36:   u32 handles[128] (IN)
  *   off 552:  u64 offsets[128] (IN)
  *   off 1576: u64 sizes[128] (IN)
  *   off 2600: u32 status (OUT) */
+static u32 nv_rs_errno_to_nv_status(int err)
+{
+    if (err == -ENOMEM)
+        return 0x00000051u; /* NV_ERR_NO_MEMORY */
+    if (err == -EPERM || err == -EACCES)
+        return 0x0000001bu; /* NV_ERR_INSUFFICIENT_PERMISSIONS */
+    if (err == -ENODEV)
+        return 0x00000040u; /* NV_ERR_INVALID_STATE */
+    if (err == -EOPNOTSUPP)
+        return 0x00000056u; /* NV_ERR_NOT_SUPPORTED */
+    return 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT */
+}
+
 static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
     struct pci_dev *pdev = NULL;
-    u64 total_size = 0, offset0 = 0, size0 = 0, export_size;
-    s32 fd = -1;
+    struct nv_rs_dmabuf_extent *extents = NULL;
+    struct dma_buf *new_buf = NULL;
+    s32 in_fd = -1, out_fd = -1;
+    u32 h_client = 0, total_objects = 0, num_objects = 0, index = 0;
+    u64 total_size = 0;
+    u8 mapping_type = 0, allow_mmap = 0;
     u32 status = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT */
-    int gpu;
-
-    /* Raw BAR1 range export bypasses per-client RM allocation ownership checks,
-     * so require CAP_SYS_ADMIN now that RMAPI device nodes are 0666. */
-    if (!capable(CAP_SYS_ADMIN))
-        return -EPERM;
+    u32 gpu_id = 0, i;
+    int gpu_minor = -1;
+    u64 client_owner = 0, control_owner = 0;
+    bool admin = capable(CAP_SYS_ADMIN);
 
     if (size != NV_RS_DMABUF_EXPORT_IOCTL_SIZE)
         return -EINVAL;
 
+    memcpy(&in_fd, top + 0, sizeof(in_fd));
+    memcpy(&h_client, top + 4, sizeof(h_client));
+    memcpy(&total_objects, top + 8, sizeof(total_objects));
+    memcpy(&num_objects, top + 12, sizeof(num_objects));
+    memcpy(&index, top + 16, sizeof(index));
     memcpy(&total_size, top + 24, sizeof(total_size));
-    memcpy(&offset0, top + 552, sizeof(offset0));
-    memcpy(&size0, top + 1576, sizeof(size0));
-    export_size = size0 ? size0 : total_size;
+    mapping_type = top[32];
+    allow_mmap = top[33];
 
-    mutex_lock(&nv_rs_rmapi_lock);
-    gpu = context->gpu;
-    if (gpu >= 0 && gpu < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[gpu].live) {
-        pdev = nv_rs_rmapi_gpu_nodes[gpu].pdev;
-    } else {
-        for (gpu = 0; gpu < NV_RS_RMAPI_MAX_GPUS; gpu++) {
-            if (nv_rs_rmapi_gpu_nodes[gpu].live && nv_rs_rmapi_gpu_nodes[gpu].pdev) {
-                pdev = nv_rs_rmapi_gpu_nodes[gpu].pdev;
-                break;
+    /* Backwards-compatible raw BAR1 diagnostic export (root-only, no RM handles). */
+    if (h_client == 0 && total_objects == 0 && num_objects == 0) {
+        u64 offset0 = 0, size0 = 0, export_size;
+        int gpu;
+
+        if (!admin)
+            return -EPERM;
+        memcpy(&offset0, top + 552, sizeof(offset0));
+        memcpy(&size0, top + 1576, sizeof(size0));
+        export_size = size0 ? size0 : total_size;
+
+        mutex_lock(&nv_rs_rmapi_lock);
+        gpu = context->gpu;
+        if (gpu >= 0 && gpu < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[gpu].live) {
+            pdev = nv_rs_rmapi_gpu_nodes[gpu].pdev;
+        } else {
+            for (gpu = 0; gpu < NV_RS_RMAPI_MAX_GPUS; gpu++) {
+                if (nv_rs_rmapi_gpu_nodes[gpu].live && nv_rs_rmapi_gpu_nodes[gpu].pdev) {
+                    pdev = nv_rs_rmapi_gpu_nodes[gpu].pdev;
+                    break;
+                }
             }
         }
-    }
-    if (pdev)
-        pci_dev_get(pdev);
-    mutex_unlock(&nv_rs_rmapi_lock);
+        if (pdev)
+            pci_dev_get(pdev);
+        mutex_unlock(&nv_rs_rmapi_lock);
 
-    if (pdev && export_size > 0) {
-        int res = nv_rs_dmabuf_export_bar1_fd(pdev, offset0, export_size);
-        if (res >= 0) {
-            fd = res;
-            status = 0;
+        if (pdev && export_size > 0) {
+            int res = nv_rs_dmabuf_export_bar1_fd(pdev, offset0, export_size);
+            if (res >= 0) {
+                out_fd = res;
+                status = 0;
+            } else {
+                status = nv_rs_errno_to_nv_status(res);
+            }
+        }
+        if (pdev)
+            pci_dev_put(pdev);
+        goto reply;
+    }
+
+    if (mapping_type > 1) {
+        status = 0x00000056u; /* NV_ERR_NOT_SUPPORTED (e.g. FORCE_C2C on PCIe) */
+        goto reply;
+    }
+    if (total_objects == 0 || total_objects > NV_RS_DMABUF_MAX_OBJECTS ||
+        num_objects == 0 || num_objects > 128u ||
+        index > total_objects || num_objects > total_objects - index ||
+        total_size == 0 || (total_size & (PAGE_SIZE - 1))) {
+        status = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT */
+        goto reply;
+    }
+
+    extents = kcalloc(num_objects, sizeof(*extents), GFP_KERNEL);
+    if (!extents) {
+        status = 0x00000051u; /* NV_ERR_NO_MEMORY */
+        goto reply;
+    }
+
+    if (mutex_lock_interruptible(&nv_rs_rmapi_lock)) {
+        kfree(extents);
+        return -ERESTARTSYS;
+    }
+    if (context->control)
+        control_owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
+
+    status = 0;
+    for (i = 0; i < num_objects; i++) {
+        struct nv_rs_dmabuf_resolved res = { 0 };
+        u32 h_mem = 0;
+        u64 off_i = 0, size_i = 0;
+        resource_size_t bar1_start, bar1_len;
+
+        memcpy(&h_mem, top + 36 + (size_t)i * 4, sizeof(h_mem));
+        memcpy(&off_i, top + 552 + (size_t)i * 8, sizeof(off_i));
+        memcpy(&size_i, top + 1576 + (size_t)i * 8, sizeof(size_i));
+
+        status = nv_rs_rmapi_resolve_dmabuf_object(nv_rs_rmapi_state, context->owner,
+                                                   control_owner, admin,
+                                                   h_client, h_mem, off_i, size_i, &res);
+        if (status != 0)
+            break;
+
+        if (res.gpu_minor >= NV_RS_RMAPI_MAX_GPUS ||
+            !nv_rs_rmapi_gpu_nodes[res.gpu_minor].live ||
+            !nv_rs_rmapi_gpu_nodes[res.gpu_minor].pdev) {
+            status = 0x00000040u; /* NV_ERR_INVALID_STATE */
+            break;
+        }
+        if (gpu_minor < 0) {
+            gpu_minor = (int)res.gpu_minor;
+            gpu_id = res.gpu_id;
+            client_owner = res.client_owner;
+            pdev = nv_rs_rmapi_gpu_nodes[gpu_minor].pdev;
+        } else if ((int)res.gpu_minor != gpu_minor || res.gpu_id != gpu_id) {
+            status = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT: cross-GPU mix */
+            break;
+        }
+
+        bar1_start = pci_resource_start(pdev, 1);
+        bar1_len = pci_resource_len(pdev, 1);
+        if (!bar1_start || res.bar1_offset >= (u64)bar1_len ||
+            res.size > (u64)bar1_len - res.bar1_offset) {
+            status = 0x00000056u; /* NV_ERR_NOT_SUPPORTED: outside BAR1 aperture */
+            break;
+        }
+
+        extents[i].h_memory = h_mem;
+        extents[i].bar1_phys = bar1_start + (resource_size_t)res.bar1_offset;
+        extents[i].size = res.size;
+    }
+
+    /* Create (or extend) the dma-buf before the lock drops, in the critical section that
+     * resolved the handles: on the revoke list, a concurrent free of any of them revokes it. */
+    if (status == 0 && pdev) {
+        if (index == 0) {
+            new_buf = nv_rs_dmabuf_export_create(pdev, client_owner, h_client, gpu_id,
+                                                 total_objects, total_size, allow_mmap != 0,
+                                                 extents, num_objects);
+            if (IS_ERR(new_buf)) {
+                status = nv_rs_errno_to_nv_status(PTR_ERR(new_buf));
+                new_buf = NULL;
+            }
+        } else {
+            int rc = nv_rs_dmabuf_export_append_fd(in_fd, client_owner, h_client,
+                                                   gpu_id, total_objects, index,
+                                                   extents, num_objects);
+            if (rc == 0)
+                out_fd = in_fd;
+            else
+                status = nv_rs_errno_to_nv_status(rc);
         }
     }
-    if (pdev)
-        pci_dev_put(pdev);
+    mutex_unlock(&nv_rs_rmapi_lock);
 
-    memcpy(top, &fd, sizeof(fd));
+    if (new_buf) {
+        int res_fd = nv_rs_dmabuf_install_fd(new_buf);
+        if (res_fd >= 0)
+            out_fd = res_fd;
+        else
+            status = nv_rs_errno_to_nv_status(res_fd);
+    }
+    kfree(extents);
+
+reply:
+    if (index == 0 || status == 0)
+        memcpy(top, &out_fd, sizeof(out_fd));
     memcpy(top + 2600, &status, sizeof(status));
     return 0;
+}
+
+bool nv_rs_rmapi_dmabuf_in_subtree(u32 h_client, u32 h_memory, u32 h_object)
+{
+    lockdep_assert_held(&nv_rs_rmapi_lock);
+    return nv_rs_rmapi_state &&
+           nv_rs_rmapi_object_in_subtree(nv_rs_rmapi_state, h_client, h_memory, h_object);
 }
 
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
@@ -1555,6 +1723,22 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             if (hclass == 0xb0ccu || hclass == 0xb1ccu || hclass == 0xb2ccu)
                 admin = true;
         }
+    }
+    /* NV_ESC_RM_FREE (0x29): revoke the dma-bufs over the memory being freed (the object itself
+     * or anything below it, or the whole client) BEFORE nv_rs_rmapi_execute returns the VRAM to
+     * the allocator. Under the lock, so that no export can resolve that memory and put a new
+     * dma-buf on the list between this revoke and the free. The revoke waits for in-flight
+     * importer DMA (e.g. NVMe), which takes no lock of this driver. */
+    if (request.command == 0x29 && request.size >= 16 && nv_rs_dmabuf_has_exports()) {
+        /* an admin may free another owner's objects: match any owner then (0) */
+        u64 match_owner = admin ? 0 : owner;
+        u32 h_root = 0, h_old = 0;
+        memcpy(&h_root, top + 0, sizeof(h_root));
+        memcpy(&h_old, top + 8, sizeof(h_old));
+        if (h_old == h_root)
+            nv_rs_dmabuf_revoke_client(match_owner, h_root);
+        else
+            nv_rs_dmabuf_revoke_handle(match_owner, h_root, h_old);
     }
     gpu_access = nv_rs_rmapi_gpu_access(&access);
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, admin, control_node,
@@ -1955,6 +2139,8 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
     if (!nv_rs_rmapi_state)
         return;
     mutex_lock(&nv_rs_rmapi_lock);
+    /* Revoke the dma-bufs over this GPU before the device and BAR1 go. */
+    nv_rs_dmabuf_revoke_pdev(pdev);
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, pci_domain_nr(pdev->bus),
                                   pdev->bus->number, PCI_SLOT(pdev->devfn));
     nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, pci_domain_nr(pdev->bus), pdev->bus->number,

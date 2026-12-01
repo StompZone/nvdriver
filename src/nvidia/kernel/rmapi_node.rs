@@ -2335,3 +2335,139 @@ pub extern "C" fn nv_rs_rmapi_register_fd(
     };
     node::register_fd(&caller, target_control.then_some(&target), same_file).0
 }
+
+/// Resolved GPU BAR1 range for one `(h_client, h_memory, offset, size)` entry of
+/// `NV_ESC_EXPORT_TO_DMABUF_FD (0xd9)`.
+#[repr(C)]
+pub struct DmabufResolvedRange {
+    pub gpu_minor: u32,
+    pub gpu_id: u32,
+    pub client_owner: u64,
+    pub bar1_offset: u64,
+    pub size: u64,
+}
+
+/// Whether `object` of `client` is `root` or lies below it in the client's object tree: freeing `root` frees
+/// `object` too. The dma-buf revoke of `NV_ESC_RM_FREE` asks this for every exported memory handle.
+///
+/// # Safety
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_object_in_subtree(
+    node: *mut Node,
+    client: u32,
+    object: u32,
+    root: u32,
+) -> bool {
+    unsafe {
+        if !valid(node) {
+            return false;
+        }
+        let server = &(&*node).server;
+        let mut handle = object;
+        // RM trees are shallow (client > device > subdevice > ...); the bound only guards a corrupt table
+        for _ in 0..32 {
+            if handle == root {
+                return true;
+            }
+            match server.object(client, handle) {
+                Some(o) if o.parent != 0 && o.parent != handle => handle = o.parent,
+                _ => return false,
+            }
+        }
+        false
+    }
+}
+
+/// Validates client ownership and resolves one RM video memory handle into its GPU minor
+/// and BAR1 aperture offset for Linux `dma-buf` P2PDMA export.
+///
+/// # Safety
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`; `out` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
+    node: *mut Node,
+    owner: u64,
+    control_owner: u64,
+    admin: bool,
+    h_client: u32,
+    h_memory: u32,
+    offset: u64,
+    size: u64,
+    out: *mut DmabufResolvedRange,
+) -> u32 {
+    unsafe {
+        use nv_rs_core::rmapi::status;
+
+        if !valid(node) || out.is_null() {
+            return status::INVALID_ARGUMENT.0;
+        }
+        if size == 0 || ((offset | size) & 0xfff) != 0 {
+            return status::INVALID_ARGUMENT.0;
+        }
+        let Some(client_owner) = (&*node).server.client_owner(h_client) else {
+            return status::INVALID_CLIENT.0;
+        };
+        let authorized =
+            admin || client_owner == owner || (control_owner != 0 && client_owner == control_owner);
+        if !authorized {
+            return status::INVALID_CLIENT.0;
+        }
+        let Some(obj) = (&*node).classes.memory.find(h_client, h_memory) else {
+            return status::OBJECT_NOT_FOUND.0;
+        };
+        let (vram_base, alloc_bytes) = match obj.backing {
+            nv_rs_core::rmapi::memory::Backing::Video { offset, bytes, .. } => (offset, bytes),
+            _ => return status::NOT_SUPPORTED.0,
+        };
+        let avail = obj.size.min(alloc_bytes);
+        let Some(end_in_obj) = offset.checked_add(size) else {
+            return status::INVALID_ARGUMENT.0;
+        };
+        if end_in_obj > avail {
+            return status::INVALID_ARGUMENT.0;
+        }
+        let Some(vram_start) = vram_base.checked_add(offset) else {
+            return status::INVALID_ARGUMENT.0;
+        };
+        let Some(vram_end) = vram_start.checked_add(size) else {
+            return status::INVALID_ARGUMENT.0;
+        };
+        let Some(gpu_minor) = (&*node).gpus.minor_of(obj.gpu) else {
+            return status::INVALID_STATE.0;
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        let bar1_offset = if let Some(g) = crate::ga10x::get(obj.gpu) {
+            if vram_end > g.mem.bar1_mapped {
+                return status::NOT_SUPPORTED.0;
+            }
+            vram_start
+        } else {
+            let id_base = bar1_identity_base(obj.gpu);
+            let id_bytes = bar1_identity_bytes(obj.gpu);
+            if id_base == 0 || vram_end > id_bytes {
+                return status::NOT_SUPPORTED.0;
+            }
+            match id_base.checked_add(vram_start) {
+                Some(off) => off,
+                None => return status::INVALID_ARGUMENT.0,
+            }
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let bar1_offset = {
+            let _ = vram_end;
+            vram_start
+        };
+        ptr::write(
+            out,
+            DmabufResolvedRange {
+                gpu_minor,
+                gpu_id: obj.gpu,
+                client_owner,
+                bar1_offset,
+                size,
+            },
+        );
+        status::OK.0
+    }
+}

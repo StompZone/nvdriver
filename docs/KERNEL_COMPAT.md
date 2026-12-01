@@ -21,6 +21,10 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `fb_is_primary_device()` → `video_is_primary_device()` in `<asm/video.h>` | declaration in `asm/video.h` (**6.9**); before it `vga_default_device()` | `ga10x_adapter.c` (via `NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE` from `kernel-open/Kbuild`) |
 | `pci_resize_resource(..., exclude_bars)` | declaration in `pci.h` (6.19, backported to 6.18 stable), else **6.19** / `UTS_UBUNTU_RELEASE_ABI` | `pci_adapter.c` ×2 (via `NV_RS_PCI_RESIZE_EXCLUDE_BARS` from `kernel-open/Kbuild`) |
 | `drm_driver.date` (field removed) | **6.14** | `nvidia-drm/nvidia_rs_drm.c` |
+| `dma_buf_move_notify` → `dma_buf_invalidate_mappings` | declaration in `dma-buf.h` (7.x) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS` from `kernel-open/compat_probes.mk`) |
+| `file->f_count` → `get_file_active()` | declaration in `fs.h` (6.8+, required on 6.12+ `file_ref_t f_ref`) | `dmabuf_p2p.c` (via `NV_RS_HAVE_GET_FILE_ACTIVE` from `kernel-open/compat_probes.mk`) |
+| `dma_buf_attach_revocable()` (else `importer_ops->invalidate_mappings`, or `->move_notify` before the rename, checked by hand) | declaration in `dma-buf.h` (7.x) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMABUF_ATTACH_REVOCABLE` from `kernel-open/compat_probes.mk`) |
+| `dma_resv_wait_timeout(obj, bool wait_all, …)` → `(obj, enum dma_resv_usage, …)` | `enum dma_resv_usage` in `dma-resv.h` (**5.19**) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMA_RESV_USAGE` from `kernel-open/compat_probes.mk`) |
 
 - Host-fixture builds (`NV_RS_*_HOST_FIXTURE`) do not pull `<linux/version.h>`. `tests/irq-mock/irq_mock.h` and `tests/rom-fw-mock/rom_fw_mock.h` define `LINUX_VERSION_CODE 0` and `KERNEL_VERSION(a,b,c)` so the guards preprocess cleanly on the host-fixture side.
 
