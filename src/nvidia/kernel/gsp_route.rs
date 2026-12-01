@@ -528,6 +528,18 @@ pub(crate) fn pre(
             return Some(0);
         }
     }
+    // NV2080_CTRL_CMD_GPU_GET_INFO_V2 (gpuInfoListSize@0, {index, data}[]@4):
+    // NV2080_CTRL_GPU_INFO_INDEX_DMABUF_CAPABILITY (0x3d) is answered by NVIDIA's kernel-side RM, not by GSP-RM
+    // (subdevice_ctrl_gpu_kernel.c: YES when osDmabufIsSupported()); GSP-RM has no dma-buf and says NO. nvdriver
+    // exports dma-bufs itself (NV_ESC_EXPORT_TO_DMABUF_FD), so it answers as the kernel-side RM does.
+    if cmd == 0x2080_0102 && params.len() >= 4 {
+        let n = (rd(params, 0) as usize).min((params.len() - 4) / 8);
+        for i in 0..n {
+            if rd(params, 4 + i * 8) == 0x3d {
+                wr(params, 8 + i * 8, 1);
+            }
+        }
+    }
     wr(top, 28, 0);
     Some(0)
 }
