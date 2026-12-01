@@ -1409,6 +1409,87 @@ static u32 nv_rs_errno_to_nv_status(int err)
     return 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT */
 }
 
+/* nvidia_rs dma-buf export of one RM video-memory object range, for callers that found the object
+ * themselves (uvm_node.c: by the CUDA GPU virtual address, through the UVM external mapping). It is
+ * the single-extent case of NV_ESC_EXPORT_TO_DMABUF_FD below, authorized the same way: the memory's
+ * client must belong to the RM file the caller passes as rm_fd (or to that file's control file), or
+ * the caller is CAP_SYS_ADMIN. A UVM mapping of the memory is not proof of ownership. Takes
+ * nv_rs_rmapi_lock itself (the caller must not hold it). Returns the new fd, or a negative errno with
+ * *status_out set to the NV_STATUS. */
+int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 offset, u64 size,
+                                     bool allow_mmap, u32 *status_out);
+int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 offset, u64 size,
+                                     bool allow_mmap, u32 *status_out)
+{
+    struct nv_rs_dmabuf_resolved res = { 0 };
+    struct nv_rs_dmabuf_extent ext;
+    struct nv_rs_rmapi_file *context;
+    struct pci_dev *pdev = NULL;
+    struct dma_buf *dmabuf = NULL;
+    struct file *rm_file;
+    resource_size_t bar1_start = 0, bar1_len = 0;
+    bool admin = capable(CAP_SYS_ADMIN);
+    u64 owner, control_owner = 0;
+    u32 st;
+    int fd;
+
+    *status_out = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT */
+    if (!size || ((offset | size) & (PAGE_SIZE - 1)))
+        return -EINVAL;
+    rm_file = fget(rm_fd);
+    if (!rm_file)
+        return -EBADF;
+    if (rm_file->f_op != &nv_rs_rmapi_operations && rm_file->f_op != &nv_rs_rmapi_gpu_operations) {
+        fput(rm_file);
+        return -EINVAL;
+    }
+    context = rm_file->private_data;
+    if (mutex_lock_interruptible(&nv_rs_rmapi_lock)) {
+        fput(rm_file);
+        return -ERESTARTSYS;
+    }
+    owner = context->owner;
+    if (context->control)
+        control_owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
+    st = nv_rs_rmapi_resolve_dmabuf_object(nv_rs_rmapi_state, owner, control_owner, admin, h_client,
+                                           h_memory, offset, size, &res);
+    if (st == 0) {
+        if (res.gpu_minor >= NV_RS_RMAPI_MAX_GPUS || !nv_rs_rmapi_gpu_nodes[res.gpu_minor].live ||
+            !nv_rs_rmapi_gpu_nodes[res.gpu_minor].pdev) {
+            st = 0x00000040u; /* NV_ERR_INVALID_STATE */
+        } else {
+            pdev = nv_rs_rmapi_gpu_nodes[res.gpu_minor].pdev;
+            bar1_start = pci_resource_start(pdev, 1);
+            bar1_len = pci_resource_len(pdev, 1);
+            if (!bar1_start || res.bar1_offset >= (u64)bar1_len ||
+                res.size > (u64)bar1_len - res.bar1_offset) {
+                st = 0x00000056u; /* NV_ERR_NOT_SUPPORTED: outside the BAR1 aperture */
+            } else {
+                /* created and on the revoke list before the lock drops: a concurrent free of
+                 * this memory revokes it (see nv_rs_dmabuf_export_create) */
+                ext.h_memory = h_memory;
+                ext.bar1_phys = bar1_start + (resource_size_t)res.bar1_offset;
+                ext.size = res.size;
+                dmabuf = nv_rs_dmabuf_export_create(pdev, res.client_owner, h_client, res.gpu_id,
+                                                    1, res.size, allow_mmap, &ext, 1);
+                if (IS_ERR(dmabuf)) {
+                    st = nv_rs_errno_to_nv_status(PTR_ERR(dmabuf));
+                    dmabuf = NULL;
+                }
+            }
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_lock);
+    fput(rm_file);
+    if (st != 0) {
+        *status_out = st;
+        return -EINVAL;
+    }
+    fd = nv_rs_dmabuf_install_fd(dmabuf);
+    *status_out = fd >= 0 ? 0 : nv_rs_errno_to_nv_status(fd);
+    return fd;
+}
+
 static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
