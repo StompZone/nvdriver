@@ -91,6 +91,8 @@ Use `./install.sh` (supports Secure Boot MOK signing; on Volta `GV100` / Tesla V
 options nvidia_rs pci_target=* runtime_engines=1
 ```
 
+On NixOS, the flake swaps the backend kernel modules (compute only, no display) under the stock `hardware.nvidia` module. Import `inputs.nvdriver.nixosModules.default` and set `hardware.nvidia.package = inputs.nvdriver.lib.nvidiaPackage config.boot.kernelPackages { };`. See [docs/NIX.md](docs/NIX.md).
+
 Key tunable parameters:
 - `v100_hbm_ndiv=82` *(default, runtime-writable `0644`)* — GV100 / CMP 100-210 HBM2 clock divider (`82` = `1107 MHz` V100S spec / +26.2%, `80` = `1080 MHz` / +23%, `78` = `1053 MHz` / +20%, `0` = stock `877.5 MHz`).
 - `v100_p0_gpc_ndiv=190` *(default, runtime-writable `0644`, auto-capped to `172` / `1290 MHz` unless Level-3 HS voltage scaling succeeds)* — GV100 dynamic P0 boost GPC NAFLL divider; can be updated live via `/sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv` without reloading the module.
@@ -171,6 +173,7 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 ├── docs/                     # Parity/unlock tables & technical write-ups
 ├── tools/                    # Validation gate, Unicorn binary oracles, VFIO VM harness & parity suites
 ├── dkms.conf                 # DKMS packaging for automatic rebuilds across kernel upgrades
+├── flake.nix, nix/           # Nix flake: modules for any NixOS kernel + hardware.nvidia integration (docs/NIX.md)
 └── install.sh                # Installer with Secure Boot MOK signing support
 ```
 
