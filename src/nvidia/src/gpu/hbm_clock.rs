@@ -185,7 +185,7 @@ fn program_coeff(
         return None;
     }
     io.write32(HBMPLL_COEFF_MC, coeff.0).ok()?;
-    let _ = safe_read(io, fbpa_coeff(0))?;
+    crate::discard::status(safe_read(io, fbpa_coeff(0))?);
     if !check_canary(io) {
         return None;
     }
@@ -246,7 +246,7 @@ pub fn unlock_gv100_hbm(
     match program_coeff(io, to, &mut delay_us) {
         Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
         None => {
-            let _ = program_coeff(io, from, &mut delay_us);
+            crate::discard::status(program_coeff(io, from, &mut delay_us));
             HbmUnlockStatus::FailedRolledBack
         }
     }
@@ -289,7 +289,7 @@ pub fn set_gv100_hbm_ndiv(
     match program_coeff(io, to, &mut delay_us) {
         Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
         None => {
-            let _ = program_coeff(io, from, &mut delay_us);
+            crate::discard::status(program_coeff(io, from, &mut delay_us));
             HbmUnlockStatus::FailedRolledBack
         }
     }

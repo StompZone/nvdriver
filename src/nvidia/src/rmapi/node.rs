@@ -222,10 +222,10 @@ pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    crate::le::u32(bytes, offset)
 }
 fn quad(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+    crate::le::u64(bytes, offset)
 }
 fn set_word(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -356,7 +356,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         address,
                         len: len as usize,
                     },
-                    Err(_) => none,
+                    Err(source) => {
+                        crate::note::dropped("src/nvidia/src/rmapi/node.rs:359", source);
+                        none
+                    }
                 }
             }
             escape::RM_CONTROL
@@ -643,12 +646,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     os.user_unmap(pages, address);
                     return result;
                 }
-                let _ = self.classes.memory.add_mapping(memory::Mapping {
+                crate::discard::status(self.classes.memory.add_mapping(memory::Mapping {
                     client,
                     memory: handle,
                     address,
                     video: false,
-                });
+                }));
                 status::OK
             }
             Backing::Video { offset: base, .. } => {
@@ -660,12 +663,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 // A BAR1 mapping is reflected and write-combined (observed on the original:
                 // the workload's request 0xc0000 comes back as 0x010d0000).
                 set_word(top, 44, flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15);
-                let _ = self.classes.memory.add_mapping(memory::Mapping {
+                crate::discard::status(self.classes.memory.add_mapping(memory::Mapping {
                     client,
                     memory: handle,
                     address,
                     video: true,
-                });
+                }));
                 status::OK
             }
             Backing::Register {
@@ -687,12 +690,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 // Register mappings return caching type 6 (default/uncached; observed on
                 // 0xc361 and 0x90e6 in rmapi-userspace.md).
                 set_word(top, 44, flags & !(7 << 23) | (6 << 23));
-                let _ = self.classes.memory.add_mapping(memory::Mapping {
+                crate::discard::status(self.classes.memory.add_mapping(memory::Mapping {
                     client,
                     memory: handle,
                     address,
                     video: false,
-                });
+                }));
                 status::OK
             }
             _ => status::NOT_SUPPORTED,
@@ -956,12 +959,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             os.user_unmap(pages, address);
             return ctx_status;
         }
-        let _ = self.classes.memory.add_mapping(memory::Mapping {
+        crate::discard::status(self.classes.memory.add_mapping(memory::Mapping {
             client: root,
             memory: new,
             address,
             video: false,
-        });
+        }));
         status::OK
     }
 
@@ -1060,7 +1063,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// [`Self::execute_with`] with the hardware side of the channel classes and the
     /// nested buffer [`Self::nested_plan`] asked for (empty when it asked for none).
-    #[allow(clippy::too_many_arguments)]
     pub fn execute_full(
         &mut self,
         os: &mut dyn OsMemory,
@@ -1106,13 +1108,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             event::ESC_ALLOC_OS_EVENT => {
                 return match self.classes.events.alloc_os_event(caller.owner, top) {
                     Ok(()) => 0,
-                    Err(_) => EINVAL,
+                    Err(source) => {
+                        crate::note::dropped("src/nvidia/src/rmapi/node.rs:1110", source);
+                        EINVAL
+                    }
                 };
             }
             event::ESC_FREE_OS_EVENT => {
                 return match self.classes.events.free_os_event(top) {
                     Ok(()) => 0,
-                    Err(_) => EINVAL,
+                    Err(source) => {
+                        crate::note::dropped("src/nvidia/src/rmapi/node.rs:1117", source);
+                        EINVAL
+                    }
                 };
             }
             _ => {}
@@ -1230,13 +1238,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             _ => return EOPNOTSUPP,
         };
-        let offset = status_offset(escape, top.len()).expect("routed escapes have a status");
+        let Some(offset) = status_offset(escape, top.len()) else {
+            return EINVAL;
+        };
         set_word(top, offset, result.0);
         0
     }
 
     /// `NV_ESC_RM_CONTROL` on its normal path.
-    #[allow(clippy::too_many_arguments)]
     fn control(
         &mut self,
         os: &mut dyn OsMemory,
@@ -1302,7 +1311,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             offset += 4;
         }
-        let _ = self.exports.attached_owners.insert(owner);
+        crate::discard::status(self.exports.attached_owners.insert(owner));
         0
     }
 

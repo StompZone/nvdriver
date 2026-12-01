@@ -890,10 +890,10 @@ impl<A: RmAlloc> Default for Table<A> {
 }
 
 fn word(params: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(params[offset..offset + 4].try_into().unwrap())
+    crate::le::u32(params, offset)
 }
 fn quad(params: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(params[offset..offset + 8].try_into().unwrap())
+    crate::le::u64(params, offset)
 }
 fn put(params: &mut [u8], offset: usize, value: u32) {
     params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -1176,7 +1176,9 @@ impl<A: RmAlloc> Table<A> {
         }) else {
             return;
         };
-        let group = slot.take().expect("slot is live");
+        let Some(group) = slot.take() else {
+            return;
+        };
         engine.method_buffers_free(group.gpu, group.id);
     }
 
@@ -1252,9 +1254,9 @@ impl<A: RmAlloc> Table<A> {
             return status::INSUFFICIENT_RESOURCES;
         };
         let veid = {
-            let group = self
-                .group_mut(request.client, request.parent)
-                .expect("found above");
+            let Some(group) = self.group_mut(request.client, request.parent) else {
+                return status::INVALID_STATE;
+            };
             match Self::allocate_veid(group, flags, requested) {
                 Ok(veid) => veid,
                 Err(status) => return status,
@@ -1297,7 +1299,9 @@ impl<A: RmAlloc> Table<A> {
         }) else {
             return;
         };
-        let share = slot.take().expect("slot is live");
+        let Some(share) = slot.take() else {
+            return;
+        };
         if let Some(group) = self.group_mut(client, share.group) {
             group.subcontexts &= !(1 << share.veid);
         }
@@ -1478,12 +1482,12 @@ impl<A: RmAlloc> Table<A> {
                 let Some(space) = space else {
                     // kchangrpapiSetLegacyMode calls pRmApi->Alloc(0x9067) for the sync
                     // share before kctxshareapiConstruct discovers there is no space.
-                    let _ = (request.internal)(group_handle, CLASS_SHARE);
+                    crate::discard::status((request.internal)(group_handle, CLASS_SHARE));
                     cleanup_rm_group(self, engine);
                     return status::INVALID_STATE;
                 };
                 if space.space.externally_owned && space.directory.is_none() {
-                    let _ = (request.internal)(group_handle, CLASS_SHARE);
+                    crate::discard::status((request.internal)(group_handle, CLASS_SHARE));
                     cleanup_rm_group(self, engine);
                     return status::INVALID_STATE;
                 }
@@ -1512,9 +1516,9 @@ impl<A: RmAlloc> Table<A> {
                         return status::INSUFFICIENT_RESOURCES;
                     }
                 }
-                let group = self
-                    .group_mut(request.client, group_handle)
-                    .expect("found above");
+                let Some(group) = self.group_mut(request.client, group_handle) else {
+                    return status::INVALID_STATE;
+                };
                 group.legacy = true;
                 group.subcontexts = (1 << LEGACY_SUBCONTEXTS) - 1;
                 group.legacy_shares = [sync, asynchronous];
@@ -1864,7 +1868,9 @@ impl<A: RmAlloc> Table<A> {
                 return status::INVALID_STATE;
             }
         }
-        let channel = self.channel_mut(client, channel).expect("found above");
+        let Some(channel) = self.channel_mut(client, channel) else {
+            return status::INVALID_STATE;
+        };
         channel.runlist = runlist;
         channel.runlist_set = true;
         status::OK
@@ -2026,7 +2032,9 @@ impl<A: RmAlloc> Table<A> {
         }) else {
             return;
         };
-        let object = slot.take().expect("slot is live");
+        let Some(object) = slot.take() else {
+            return;
+        };
         let Some(channel) = self.channel(client, object.channel) else {
             return;
         };
@@ -2189,7 +2197,7 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             };
             if channel.client == client && channel.group == handle && !channel.runlist_set {
-                let _ = self.set_runlist(client, channel.handle, runlist);
+                crate::discard::status(self.set_runlist(client, channel.handle, runlist));
             }
         }
         let (enable, skip_submit, skip_enable) = (params[0] != 0, params[1] != 0, params[2] != 0);
@@ -2287,12 +2295,12 @@ impl<A: RmAlloc> Table<A> {
             .take(MAX_GROUP_CHANNELS)
             .count();
         for member in self.members(client, handle).take(count) {
-            let _ = engine.disable(group.gpu, member.id);
+            crate::discard::status(engine.disable(group.gpu, member.id));
         }
         let result = engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout));
         for member in self.members(client, handle).take(count) {
             if member.enabled {
-                let _ = engine.enable(group.gpu, member.id);
+                crate::discard::status(engine.enable(group.gpu, member.id));
             }
         }
         result
@@ -2489,24 +2497,24 @@ impl<A: RmAlloc> Table<A> {
                     ch.enabled = false;
                     ch.on_runlist = false;
                     ch.disables = ch.disables.saturating_add(1);
-                    let _ = engine.disable(gpu, chid);
+                    crate::discard::status(engine.disable(gpu, chid));
                 }
             }
         }
 
         // 2. Preempt the faulting TSG, unbind its channels (`_nv028131rm` -> `_nv027719rm`),
         //    and rebuild the runlist excluding it.
-        let _ = engine.preempt_group(gpu, group_id, true, None);
+        crate::discard::status(engine.preempt_group(gpu, group_id, true, None));
         for idx in 0..self.channels.len() {
             if let Some(ch) = self.channels[idx].as_mut() {
                 if ch.client == client && ch.group == group_handle {
                     let chid = ch.id;
                     ch.bound = false;
-                    let _ = engine.unbind(gpu, chid);
+                    crate::discard::status(engine.unbind(gpu, chid));
                 }
             }
         }
-        let _ = self.submit_runlist(engine, gpu, runlist);
+        crate::discard::status(self.submit_runlist(engine, gpu, runlist));
 
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
         let time = engine.timestamp(gpu);
@@ -2701,10 +2709,10 @@ impl<A: RmAlloc> Table<A> {
         } else {
             return status::OBJECT_NOT_FOUND;
         };
-        let (gpu_id, group_handle, ch_id, ch_inst) = {
-            let ch = self.channels[ch_index].as_ref().unwrap();
-            (ch.gpu, ch.group, ch.id, ch.instance)
+        let Some(ch) = self.channels.entry(ch_index) else {
+            return status::OBJECT_NOT_FOUND;
         };
+        let (gpu_id, group_handle, ch_id, ch_inst) = (ch.gpu, ch.group, ch.id, ch.instance);
         let group_id = self.group(target_client, group_handle).map_or(0, |g| g.id);
         let result = engine.promote_ctx(gpu_id, group_id, ch_id, ch_inst, &entries[..entry_count]);
         if result == status::OK && has_main {
@@ -2752,10 +2760,10 @@ impl<A: RmAlloc> Table<A> {
         } else {
             return status::OBJECT_NOT_FOUND;
         };
-        let (gpu_id, group_handle, ch_id, ch_inst) = {
-            let ch = self.channels[ch_index].as_ref().unwrap();
-            (ch.gpu, ch.group, ch.id, ch.instance)
+        let Some(ch) = self.channels.entry(ch_index) else {
+            return status::OBJECT_NOT_FOUND;
         };
+        let (gpu_id, group_handle, ch_id, ch_inst) = (ch.gpu, ch.group, ch.id, ch.instance);
         let group_id = self.group(target_client, group_handle).map_or(0, |g| g.id);
         let result = engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst);
         if result == status::OK {
@@ -2833,10 +2841,10 @@ impl<A: RmAlloc> Table<A> {
         if !flag_3b0 {
             if several {
                 self.for_each_member_in_order(client, group_handle, count, |member| {
-                    let _ = engine.disable(gpu, member.id);
+                    crate::discard::status(engine.disable(gpu, member.id));
                 });
                 if let Some(group_id) = group_id {
-                    let _ = engine.preempt_group(gpu, group_id, true, None);
+                    crate::discard::status(engine.preempt_group(gpu, group_id, true, None));
                     engine.bus_flush(gpu);
                 }
                 engine.channel_status(gpu, id);
@@ -2844,23 +2852,23 @@ impl<A: RmAlloc> Table<A> {
             // The teardown table of `_nv028267rm` (`.rodata+0x4c5a930`), in its order:
             // disable, group preempt with its wait, runlist removal, the flush, the status
             // snapshot, the unbind; then the bus flush at its exit.
-            let _ = engine.disable(gpu, id);
+            crate::discard::status(engine.disable(gpu, id));
             if let Some(channel) = self.channels[index].as_mut() {
                 channel.enabled = false;
             }
             if let Some(group_id) = group_id {
-                let _ = engine.preempt_group(gpu, group_id, true, None);
+                crate::discard::status(engine.preempt_group(gpu, group_id, true, None));
                 engine.bus_flush(gpu);
             }
             if on_runlist {
                 if let Some(channel) = self.channels[index].as_mut() {
                     channel.on_runlist = false;
                 }
-                let _ = self.submit_runlist(engine, gpu, runlist);
+                crate::discard::status(self.submit_runlist(engine, gpu, runlist));
             }
             engine.runlist_flush(gpu);
             engine.channel_status(gpu, id);
-            let _ = engine.unbind(gpu, id);
+            crate::discard::status(engine.unbind(gpu, id));
             if let Some(channel) = self.channels[index].as_mut() {
                 channel.bound = false;
             }
@@ -2870,11 +2878,11 @@ impl<A: RmAlloc> Table<A> {
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
                 if member.enabled && member.id != id {
-                    let _ = engine.enable(gpu, member.id);
+                    crate::discard::status(engine.enable(gpu, member.id));
                 }
             });
             if let Some(group_id) = group_id {
-                let _ = engine.preempt_group(gpu, group_id, false, None);
+                crate::discard::status(engine.preempt_group(gpu, group_id, false, None));
             }
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
@@ -2946,12 +2954,16 @@ impl<A: RmAlloc> Table<A> {
         if self.channels[index].is_some_and(|channel| channel.physical != 0) {
             self.stop_channel(engine, index);
         }
-        let channel = self.channels[index].expect("slot is live");
-        engine.instance_free(channel.gpu, channel.id, channel.instance);
+        let Some(channel_group) = self.channels.entry(index).map(|channel| channel.group) else {
+            return;
+        };
+        if let Some(channel) = self.channels.entry(index) {
+            engine.instance_free(channel.gpu, channel.id, channel.instance);
+        }
         self.channels[index] = None;
         // kchangrpRemoveChannel: an empty group has no runlist.
-        if self.member_count(client, channel.group) == 0 {
-            if let Some(group) = self.group_mut(client, channel.group) {
+        if self.member_count(client, channel_group) == 0 {
+            if let Some(group) = self.group_mut(client, channel_group) {
                 group.runlist_assigned = false;
             }
         }

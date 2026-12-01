@@ -30,6 +30,10 @@ optional_step() {
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
+# The panic/swallow/suppression gate. `--production` masks tests and generated
+# files; `--baseline` makes pre-existing deliberate error-mappings a ratchet
+# instead of a wall. Regenerate with `--write-baseline` after fixing one.
+step audit bash scripts/audit-bad-patterns.sh --production --baseline --strict
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry native_compute pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done

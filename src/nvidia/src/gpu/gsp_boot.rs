@@ -1025,9 +1025,7 @@ mod tests {
         let mut buf = vec![0xffu8; r3.total_bytes() as usize];
         r3.build(&mut buf, base).unwrap();
 
-        let entry = |buf: &[u8], index: usize| {
-            u64::from_le_bytes(buf[index * 8..index * 8 + 8].try_into().unwrap())
-        };
+        let entry = |buf: &[u8], index: usize| crate::le::u64(buf, index * 8);
         assert_eq!(entry(&buf, 0), base + 0x1000);
         assert_eq!(entry(&buf[0x1000..], 0), base + 0x2000);
         assert_eq!(entry(&buf[0x1000..], 1), base + 0x3000);
@@ -1063,9 +1061,7 @@ mod tests {
         ];
         r3.build_page_tables(&mut pt, 0x2_0000_0000, &runs).unwrap();
 
-        let entry = |buf: &[u8], index: usize| {
-            u64::from_le_bytes(buf[index * 8..index * 8 + 8].try_into().unwrap())
-        };
+        let entry = |buf: &[u8], index: usize| crate::le::u64(buf, index * 8);
         // The directories map their own contiguous pages arithmetically.
         assert_eq!(entry(&pt, 0), 0x2_0000_1000);
         assert_eq!(entry(&pt[0x1000..], 0), 0x2_0000_2000);
@@ -1820,12 +1816,12 @@ pub fn reset_gsp_falcon(
     let v = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v | 1)?;
     for _ in 0..GSP_RESET_PROPAGATION_DELAY_READS {
-        let _ = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
+        crate::discard::status(io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?);
     }
     let v2 = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v2 & !1)?;
     for _ in 0..GSP_RESET_PROPAGATION_DELAY_READS {
-        let _ = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
+        crate::discard::status(io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?);
     }
 
     for _ in 0..GSP_RESET_SCRUB_POLL_ITERS {
@@ -1915,7 +1911,7 @@ pub fn poll_gh100_bcr_boot_done(
             return Ok(false);
         }
     }
-    let _ = io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)?;
+    crate::discard::status(io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)?);
     Err(nv_rs_abi::NvStatus(0x55))
 }
 

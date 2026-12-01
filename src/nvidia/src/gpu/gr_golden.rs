@@ -131,7 +131,7 @@ pub const fn method_class_kind(class_id: u16) -> u32 {
 /// Polls GR until idle (`_nv033729rm` core check: `0x400700`, `0x409b00`, `0x200`, `0x40060c`).
 pub fn wait_gr_idle<I: Io>(io: &mut I) -> NvStatus {
     for _ in 0..MAX_POLLS {
-        let _ = io.read32(GR_STATUS);
+        crate::discard::status(io.read32(GR_STATUS));
         let cur = io.read32(GR_CUR_CTX);
         let enabled = (io.read32(PMC_ENABLE) & PMC_ENABLE_GR) != 0;
         if (cur & 0x8000_0000) == 0 || !enabled {
@@ -164,32 +164,32 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
     // Slot +0x1240(1) (_nv031731rm): force FECS/GPCCS/BE clocks on + readback.
     let v = io.read32(FECS_FORCE_CLK);
     io.write32(FECS_FORCE_CLK, v | 0x10);
-    let _ = io.read32(FECS_FORCE_CLK);
+    crate::discard::status(io.read32(FECS_FORCE_CLK));
     let v = io.read32(GPCCS_FORCE_CLK);
     io.write32(GPCCS_FORCE_CLK, v | 0x10);
-    let _ = io.read32(GPCCS_FORCE_CLK);
+    crate::discard::status(io.read32(GPCCS_FORCE_CLK));
     let v = io.read32(BE_FORCE_CLK);
     io.write32(BE_FORCE_CLK, v | 0x10);
-    let _ = io.read32(BE_FORCE_CLK);
+    crate::discard::status(io.read32(BE_FORCE_CLK));
 
     // Slot +0x11a0 (_nv033330rm): ctxsw reset pulse (3 us + readback each).
     io.write32(FECS_CTXSW_RESET_CTL, 0x70);
     io.delay_us(3);
-    let _ = io.read32(FECS_CTXSW_RESET_CTL);
+    crate::discard::status(io.read32(FECS_CTXSW_RESET_CTL));
     io.write32(FECS_CTXSW_RESET_CTL, 0x770);
     io.delay_us(3);
-    let _ = io.read32(FECS_CTXSW_RESET_CTL);
+    crate::discard::status(io.read32(FECS_CTXSW_RESET_CTL));
 
     // Slot +0x1240(0) (_nv031731rm): clear force-clock bit 4 + readback.
     let v = io.read32(FECS_FORCE_CLK);
     io.write32(FECS_FORCE_CLK, v & !0x10);
-    let _ = io.read32(FECS_FORCE_CLK);
+    crate::discard::status(io.read32(FECS_FORCE_CLK));
     let v = io.read32(GPCCS_FORCE_CLK);
     io.write32(GPCCS_FORCE_CLK, v & !0x10);
-    let _ = io.read32(GPCCS_FORCE_CLK);
+    crate::discard::status(io.read32(GPCCS_FORCE_CLK));
     let v = io.read32(BE_FORCE_CLK);
     io.write32(BE_FORCE_CLK, v & !0x10);
-    let _ = io.read32(BE_FORCE_CLK);
+    crate::discard::status(io.read32(BE_FORCE_CLK));
 
     io.write32(FE_CTXSW_USER_STATE, 0x10);
     for _ in 0..MAX_POLLS {
@@ -491,7 +491,7 @@ pub fn replay_init_lists<I: Io>(
 
     // Save & clear 0x404154.
     let saved_404154 = io.read32(FE_CTXSW_HALT_REG);
-    let _ = io.read32(FE_CTXSW_HALT_REG);
+    crate::discard::status(io.read32(FE_CTXSW_HALT_REG));
     io.write32(FE_CTXSW_HALT_REG, 0);
 
     // Row 9 & 10: `_nv033774rm(..., 0)` global CBs + `_nv031689rm` per-PPC CBs.

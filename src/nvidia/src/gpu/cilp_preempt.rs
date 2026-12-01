@@ -79,13 +79,13 @@ impl PreemptController {
             return NvStatus(0x56);
         }
         let user_state = ((gfx as u32) << 4) | (compute as u32);
-        let _ = io.write32(NV_PGRAPH_PRI_FE_CTXSW_USER_STATE0, user_state);
+        crate::discard::status(io.write32(NV_PGRAPH_PRI_FE_CTXSW_USER_STATE0, user_state));
         let sm_ctl = if compute == ComputePreemptMode::Cilp {
             1u32
         } else {
             0u32
         };
-        let _ = io.write32(NV_PGRAPH_PRI_GPCS_TPCS_SM_PREEMPT_CTL, sm_ctl);
+        crate::discard::status(io.write32(NV_PGRAPH_PRI_GPCS_TPCS_SM_PREEMPT_CTL, sm_ctl));
         self.compute_mode = compute;
         self.gfx_mode = gfx;
         NvStatus::OK

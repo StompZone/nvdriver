@@ -346,7 +346,7 @@ fn put(params: &mut [u8], offset: usize, value: u32) {
 }
 
 fn get(params: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(params[offset..offset + 4].try_into().unwrap())
+    crate::le::u32(params, offset)
 }
 
 /// 0x1f0 `NV0000_CTRL_CMD_SYSTEM_GET_FEATURES` (4 bytes). Bit 0 is always set by the closed
@@ -733,7 +733,7 @@ pub fn build_version(params: &mut [u8], writes: &mut UserWrites) -> NvStatus {
     let mut addresses = [0u64; 3];
     for (index, address) in addresses.iter_mut().enumerate() {
         let field = 8 + 8 * index;
-        *address = u64::from_le_bytes(params[field..field + 8].try_into().unwrap());
+        *address = crate::le::u64(params, field);
     }
     if addresses.contains(&0) {
         put(params, 0, required as u32);

@@ -143,7 +143,6 @@ struct SessionSlot {
     handle: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct DeviceSlot {
     handle: u64,
@@ -153,14 +152,10 @@ struct DeviceSlot {
     prefetch_faults_enabled: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct AddressSpaceSlot {
     handle: u64,
     device_handle: u64,
-    va_base: u64,
-    va_size: u64,
-    ats_enabled: bool,
     page_dir_phys: Option<u64>,
     page_dir_entries: u32,
     page_dir_vidmem: bool,
@@ -171,7 +166,6 @@ struct AddressSpaceSlot {
     user_va_space: u32,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct P2pObjectSlot {
     handle: u32,
@@ -180,21 +174,17 @@ struct P2pObjectSlot {
     dev2: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct TsgSlot {
     handle: u64,
     va_space_handle: u64,
-    engine_type: u32,
     engine_index: u32,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct ChannelSlot {
     handle: u64,
     tsg_handle: u64,
-    num_gp_fifo_entries: u32,
     hw_gpu_id: u32,
     hw_runlist: u32,
     hw_tsg_id: u16,
@@ -203,15 +193,12 @@ struct ChannelSlot {
     hw_userd_phys: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct PagingChannelSlot {
     handle: u64,
     device_handle: u64,
-    engine_index: u32,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct MemoryAllocSlot {
     va_space_handle: u64,
@@ -221,7 +208,6 @@ struct MemoryAllocSlot {
     phys_handle: u32,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct AccessCntrSlot {
     handle: u32,
@@ -231,7 +217,6 @@ struct AccessCntrSlot {
     threshold: u32,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct DupedHandleSlot {
     handle: u32,
@@ -240,7 +225,6 @@ struct DupedHandleSlot {
     user_object: u32,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct RetainedChannelSlot {
     handle: u64,
@@ -251,19 +235,14 @@ struct RetainedChannelSlot {
     bound_resources: u32,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct FaultInfoSlot {
     device_handle: u64,
-    replayable_buffer_size: u32,
-    non_replayable_buffer_size: u32,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct CslContextSlot {
     handle: u64,
-    channel_handle: u64,
     key_rotation_id: u32,
     iv_counter: u64,
     message_pool_remaining: u64,
@@ -497,7 +476,7 @@ impl UvmInterfaceRegistry {
         for idx in 0..MAX_UVM_ADDRESS_SPACES {
             if let Some(vas) = self.address_spaces[idx] {
                 if vas.device_handle == device {
-                    let _ = self.address_space_destroy(vas.handle);
+                    crate::discard::status(self.address_space_destroy(vas.handle));
                 }
             }
         }
@@ -680,9 +659,6 @@ impl UvmInterfaceRegistry {
                 *slot = Some(AddressSpaceSlot {
                     handle,
                     device_handle: device,
-                    va_base,
-                    va_size,
-                    ats_enabled: enable_ats,
                     page_dir_phys: None,
                     page_dir_entries: 0,
                     page_dir_vidmem: false,
@@ -864,7 +840,6 @@ impl UvmInterfaceRegistry {
                 *slot = Some(TsgSlot {
                     handle,
                     va_space_handle: va_space,
-                    engine_type: params.engine_type,
                     engine_index: params.engine_index,
                 });
                 return Ok(handle);
@@ -912,7 +887,6 @@ impl UvmInterfaceRegistry {
                 *slot = Some(ChannelSlot {
                     handle,
                     tsg_handle: tsg,
-                    num_gp_fifo_entries: params.num_gp_fifo_entries,
                     hw_gpu_id: 0,
                     hw_runlist: 0,
                     hw_tsg_id: 0,
@@ -941,7 +915,9 @@ impl UvmInterfaceRegistry {
     pub fn paging_channel_allocate(
         &mut self,
         device: u64,
-        params: UvmGpuPagingChannelAllocParams,
+        // The engine index stays in the ABI but is not retained: the paging
+        // channel's identity is its handle and its device.
+        _params: UvmGpuPagingChannelAllocParams,
     ) -> Result<u64, NvStatus> {
         let _ = self.device_gpu(device)?;
         let handle = self.alloc_handle();
@@ -950,7 +926,6 @@ impl UvmInterfaceRegistry {
                 *slot = Some(PagingChannelSlot {
                     handle,
                     device_handle: device,
-                    engine_index: params.engine_index,
                 });
                 return Ok(handle);
             }
@@ -1609,8 +1584,6 @@ impl UvmInterfaceRegistry {
                 let non_rep = 16 * 1024;
                 *slot = Some(FaultInfoSlot {
                     device_handle: device,
-                    replayable_buffer_size: rep,
-                    non_replayable_buffer_size: non_rep,
                 });
                 return Ok((rep, non_rep));
             }
@@ -1924,7 +1897,6 @@ impl UvmInterfaceRegistry {
             if slot.is_none() {
                 *slot = Some(CslContextSlot {
                     handle,
-                    channel_handle: channel,
                     key_rotation_id: 1,
                     iv_counter: 1,
                     message_pool_remaining: 1u64 << 32,
