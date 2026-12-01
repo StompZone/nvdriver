@@ -15,7 +15,7 @@ use crate::ga10x_objects as objs;
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_ga10x_note(
         pci: *mut core::ffi::c_void,
         what: *const u8,
@@ -941,7 +941,7 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
 
 /// The deferred retry of RM events (rmapi_node.c's work item, under the RM API node's lock): what the IRQ threads
 /// could not post because the node stayed busy is posted now.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_events_retry(node: *mut core::ffi::c_void) {
     crate::ga10x_events::retry(|gpu, mask| {
         unsafe { nv_rs_gpu_events(node, gpu, mask) };
@@ -953,7 +953,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(node: *mut core::ffi::c_void) {
 /// posted (`engineNonStallIntrNotify` -> `nv_post_event`: dataless, the file's poll reports it). Returns the number
 /// of non-stall events registered on the GPU for any slot. Runs under the RM API node's lock (rmapi_node.c
 /// `nv_rs_rmapi_engine_events`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_events(
     node: *mut core::ffi::c_void,
     gpu: u32,

@@ -36,11 +36,11 @@ use nv_rs_core::uvm::replayable_faults::{
     CoalescedFault, FaultPageMapper, ReplayType, ReplayableFaultRing, ServiceSummary,
 };
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
-    fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -166,8 +166,8 @@ fn lookup_cold_irq_handle(pci: *mut c_void) -> (*mut c_void, u64) {
     for i in 0..MAX_LIVE_GPUS {
         if COLD_IRQ_PCI[i].load(Ordering::Acquire) == pci {
             let handle = COLD_IRQ_HANDLE[i].load(Ordering::Acquire);
-            let gen = COLD_IRQ_GEN[i].load(Ordering::Acquire);
-            return (handle, gen);
+            let r#gen = COLD_IRQ_GEN[i].load(Ordering::Acquire);
+            return (handle, r#gen);
         }
     }
     (core::ptr::null_mut(), 0)
@@ -199,51 +199,59 @@ impl RegisterIo for IrqTopIo {
 }
 
 unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
-    if ctx.is_null() {
-        return -22;
+    unsafe {
+        if ctx.is_null() {
+            return -22;
+        }
+        let eng = &mut *ctx.cast::<LiveEngine>();
+        eng.irq_armed = false;
+        if !eng.pci.is_null() {
+            let mut irq_io = IrqTopIo(eng.pci);
+            let _ = StormGuardedServicer::mask_all(&mut irq_io);
+        }
+        0
     }
-    let eng = &mut *ctx.cast::<LiveEngine>();
-    eng.irq_armed = false;
-    if !eng.pci.is_null() {
-        let mut irq_io = IrqTopIo(eng.pci);
-        let _ = StormGuardedServicer::mask_all(&mut irq_io);
-    }
-    0
 }
 
 unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
-    if ctx.is_null() {
-        return -22;
+    unsafe {
+        if ctx.is_null() {
+            return -22;
+        }
+        let eng = &mut *ctx.cast::<LiveEngine>();
+        if eng.pci.is_null() || eng.irq_servicer.active_mask == 0 || eng.irq_servicer.stuck_mask != 0 {
+            return -5;
+        }
+        let mut irq_io = IrqTopIo(eng.pci);
+        let _ = irq_io.write32(XVE_EOI, 0);
+        let _ = irq_io.write32(PMC_INTR_EN_SET_0, eng.irq_servicer.active_mask);
+        eng.irq_armed = true;
+        0
     }
-    let eng = &mut *ctx.cast::<LiveEngine>();
-    if eng.pci.is_null() || eng.irq_servicer.active_mask == 0 || eng.irq_servicer.stuck_mask != 0 {
-        return -5;
-    }
-    let mut irq_io = IrqTopIo(eng.pci);
-    let _ = irq_io.write32(XVE_EOI, 0);
-    let _ = irq_io.write32(PMC_INTR_EN_SET_0, eng.irq_servicer.active_mask);
-    eng.irq_armed = true;
-    0
 }
 
 unsafe extern "C" fn live_irq_top(ctx: *mut c_void, _vector: u32) -> u32 {
-    if ctx.is_null() {
-        return NONE;
-    }
-    let eng = &mut *ctx.cast::<LiveEngine>();
-    if eng.irq_top_half() {
-        WAKE_THREAD
-    } else {
-        NONE
+    unsafe {
+        if ctx.is_null() {
+            return NONE;
+        }
+        let eng = &mut *ctx.cast::<LiveEngine>();
+        if eng.irq_top_half() {
+            WAKE_THREAD
+        } else {
+            NONE
+        }
     }
 }
 
 unsafe extern "C" fn live_irq_thread(ctx: *mut c_void, _vector: u32) {
-    if ctx.is_null() {
-        return;
+    unsafe {
+        if ctx.is_null() {
+            return;
+        }
+        let eng = &mut *ctx.cast::<LiveEngine>();
+        eng.irq_thread_service();
     }
-    let eng = &mut *ctx.cast::<LiveEngine>();
-    eng.irq_thread_service();
 }
 
 static LIVE_IRQ_OPS: IrqCallbacks = IrqCallbacks {
@@ -473,7 +481,7 @@ pub struct LiveEngine {
     /// BAR1 PDE1 VRAM address & extended directory range `[4..bar1_ext_dir_end)` for cleanup.
     pub bar1_ext_pde1: u64,
     pub bar1_ext_dir_end: u32,
-    /// VRAM bytes the extended BAR1 identity window maps from 0 (0: only bar1_bringup's window).
+    /// Bytes `extend_bar1_identity_map` added beyond the first 2 GiB - 2 MiB window.
     pub bar1_ext_bytes: u64,
     /// GV100 hardware replayable MMU fault buffer ring (`0x100e38..0x100e48`).
     pub fault_ring: ReplayableFaultRing,
@@ -705,8 +713,8 @@ impl LiveEngine {
             && self.irq_handle.is_null()
             && matches!(self.arch_mode, EngineArchMode::VoltaGv100)
         {
-            let (raw, gen) = lookup_cold_irq_handle(self.pci);
-            if !raw.is_null() && gen != 0 && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0 {
+            let (raw, _) = lookup_cold_irq_handle(self.pci);
+            if !raw.is_null() && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0 {
                 self.irq_handle = raw;
             }
             return;
@@ -720,9 +728,9 @@ impl LiveEngine {
         let _ = servicer.thread_service(self);
         self.irq_servicer = servicer;
         if self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0 {
-            let (raw, gen) = lookup_cold_irq_handle(self.pci);
-            if !raw.is_null() && gen != 0 {
-                let err = if self.bound_irq_handle == raw && self.bound_irq_gen == gen {
+            let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
+            if !raw.is_null() && r#gen != 0 {
+                let err = if self.bound_irq_handle == raw && self.bound_irq_gen == r#gen {
                     0
                 } else if matches!(self.arch_mode, EngineArchMode::VoltaGv100) && cfg!(not(nv_rs_edu_guest)) {
                     // on a GV100 the GA10x event code's callbacks wrap these and add RM events from the engines'
@@ -740,7 +748,7 @@ impl LiveEngine {
                 };
                 if err == 0 {
                     self.bound_irq_handle = raw;
-                    self.bound_irq_gen = gen;
+                    self.bound_irq_gen = r#gen;
                     self.irq_handle = raw;
                     let arm_err = unsafe { nv_rs_irq_arm(raw) };
                     if arm_err != 0 {
@@ -1805,13 +1813,6 @@ impl LiveEngine {
         }
         self.bar1_ext_pde1 = pde1;
         self.bar1_ext_dir_end = max_dir;
-        // what the installed directories map from VRAM 0 (a failed allocation ends the loop early); none installed:
-        // 0, bar1_bringup's window applies
-        self.bar1_ext_bytes = if max_dir > 4 {
-            (u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base
-        } else {
-            0
-        };
         self.flush_bus();
         // Invalidate BAR1 MMU TLB (VID_MEM PDB aperture = 0, INVALIDATE_ENTRIES = 0x8000_00c5).
         for _ in 0..10_000 {
@@ -1828,7 +1829,9 @@ impl LiveEngine {
             }
         }
         self.flush_bus();
-        let mapped_mib = ((u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base) >> 20;
+        let mapped_bytes = (u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base;
+        self.bar1_ext_bytes = mapped_bytes.saturating_sub(0x7fe0_0000);
+        let mapped_mib = mapped_bytes >> 20;
         unsafe { nv_rs_bringup_note(self.pci, NOTE_BAR1_EXTEND, mapped_mib as u32) };
     }
 

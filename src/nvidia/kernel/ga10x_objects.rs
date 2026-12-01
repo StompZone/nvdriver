@@ -14,7 +14,7 @@ use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, DmaBuf, EINVAL, ENOMEM, ENOSPC};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
         -> u32;
     fn nv_rs_os_capable_admin() -> bool;

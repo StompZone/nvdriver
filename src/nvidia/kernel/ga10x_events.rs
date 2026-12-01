@@ -29,7 +29,7 @@ use crate::ga10x_gsp::{self, EINVAL, ENODEV};
 use crate::irq::{IrqCallbacks, HANDLED, MSI, NONE, WAKE_THREAD};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_irq_prepare(
         pci: *mut c_void,
         allowed: u32,
