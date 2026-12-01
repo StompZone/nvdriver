@@ -41,6 +41,30 @@ def sh(cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedP
     return subprocess.run(cmd, shell=True, text=True, capture_output=True, check=check, timeout=timeout)
 
 
+def refuse_nvidia_clients() -> None:
+    """Refuse stock-driver unbinding while any NVIDIA device node has a user.
+
+    This is deliberately conservative across GPUs: NVML/display clients can
+    hold shared nodes. It is a preflight snapshot, not a lock against new users.
+    """
+    nodes = sorted(str(p) for p in Path("/dev").glob("nvidia*") if not p.is_dir())
+    if not nodes:
+        return
+    command = ([] if os.geteuid() == 0 else ["sudo", "-n"]) + ["fuser", "-v", *nodes]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=15,
+                                env=dict(os.environ, LC_ALL="C"))
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"cannot check NVIDIA device clients: {error}") from error
+    if result.returncode == 0 or result.stdout.strip():
+        raise RuntimeError("NVIDIA device clients are still active; close them before unbinding.\n"
+                           + result.stdout + result.stderr)
+    # fuser returns 1 with no output when none of the files has a user. Errors,
+    # including a missing tool or failed sudo, must not mean the GPU is idle.
+    if result.returncode != 1 or result.stderr.strip():
+        raise RuntimeError("cannot check NVIDIA device clients: " + result.stderr.strip())
+
+
 def ensure_vfio_bound(bdf: str) -> None:
     iommu_dir = Path(f"/sys/bus/pci/devices/{bdf}/iommu_group/devices")
     if not iommu_dir.exists():
@@ -54,6 +78,8 @@ def ensure_vfio_bound(bdf: str) -> None:
         drv = drv_link.resolve().name
         if drv == "vfio-pci":
             return
+        if drv == "nvidia":
+            refuse_nvidia_clients()
         sh(f"echo {bdf} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
 
     sh(f"echo vfio-pci | sudo tee /sys/bus/pci/devices/{bdf}/driver_override >/dev/null")
