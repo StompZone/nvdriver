@@ -239,8 +239,9 @@ pub fn caps(params: &mut [u8]) -> NvStatus {
     if params.len() < 44 {
         return status::INVALID_ARGUMENT;
     }
-    if u32::from_le_bytes(params[40..44].try_into().unwrap()) != 0 {
-        // `bCapsPopulated` is true: the table is the caller's already-populated one.
+    if params[40] != 0 {
+        // `bCapsPopulated` is a one-byte NvBool: the table is the caller's
+        // already-populated one.
         return status::OK;
     }
     for (index, value) in CAPS {
@@ -338,5 +339,12 @@ mod tests {
         let mut short = vec![0u8; 40];
         assert_eq!(caps(&mut short), status::INVALID_ARGUMENT);
         assert!(short.iter().all(|&b| b == 0));
+
+        // `bCapsPopulated` is a one-byte NvBool: bytes 41-43 are padding and must
+        // not affect the check. A zero flag with garbage padding gets the table.
+        let mut padded = vec![0u8; 48];
+        padded[41..44].fill(0xdd);
+        assert_eq!(caps(&mut padded), status::OK);
+        assert_eq!(word(&padded, 0), CAPS[0].1);
     }
 }
