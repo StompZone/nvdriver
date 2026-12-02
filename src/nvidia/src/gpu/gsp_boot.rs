@@ -349,7 +349,7 @@ pub fn init_wpr_meta_gb10b(inp: &Gh100WprInputs) -> GspFwWprMeta {
     m
 }
 
-/// Exact GSP-RM WPR heap size calculation matching `_nv041332rm` (`kgspCalculateWprHeapSize`).
+/// Exact GSP-RM WPR heap size calculation matching `_nv041332rm` (`kgspGetFwHeapSize_IMPL` in 580.178.04).
 ///
 /// When `override_mb != 0`, clamps `override_mb` into `[min_mb, min(max_mb, cap_mb)]` and returns
 /// bytes (`<< 20`). Otherwise computes:

@@ -399,7 +399,8 @@ pub fn send_rpc_fragmented(
 }
 
 /// Receives and reassembles a primary RPC response followed by zero or more
-/// `CONTINUATION_RECORD` (`0x47`) packets into `out_payload`, matching `_nv013893rm` `[A]`.
+/// `CONTINUATION_RECORD` (`0x47`) packets into `out_payload` (receive-side counterpart to
+/// send-side `_nv013893rm`; MSGQ receive path is `_nv013982rm` -> `_nv000342rm` `[A]`).
 #[allow(clippy::too_many_arguments)]
 pub fn recv_rpc_reassembled(
     io: &mut impl RegisterIo,
@@ -1026,7 +1027,8 @@ pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
 /// into an initial record followed by one or more `CONTINUATION_RECORD` chunks.
 pub const GSP_FUNC_CONTINUATION_RECORD: u32 = 0x47;
 
-/// Zero-allocation reassembler for fragmented GSP-RM RPC responses (`_nv013893rm`).
+/// Zero-allocation reassembler for fragmented GSP-RM RPC responses (receive-side counterpart to
+/// send-side `_nv013893rm`; MSGQ receive path is `_nv013982rm` -> `_nv000342rm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GspContinuationAssembler {
     pub expected_len: usize,

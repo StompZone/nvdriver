@@ -1473,7 +1473,8 @@ impl<'a> ContinuationSplitter<'a> {
     }
 }
 
-/// Exact `CONTINUATION_RECORD` (`0x47`) reassembler matching the receive loop in `_nv013893rm` `[A]`.
+/// Receive-side `CONTINUATION_RECORD` (`0x47`) reassembler (counterpart to send-side `_nv013893rm`;
+/// MSGQ receive path is `_nv013982rm` -> `_nv000342rm` `[A]`).
 #[derive(Clone, Copy, Debug)]
 pub struct ContinuationAssembler {
     expected_func: u32,
