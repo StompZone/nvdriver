@@ -10,7 +10,6 @@
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/io.h>
-#include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/mm.h>
@@ -316,9 +315,13 @@ module_param(driver_version, charp, 0444);
 MODULE_PARM_DESC(driver_version,
                  "Reported NVIDIA userspace driver version string for NVML/libcuda matching (default 580.178.04, independent of gsp_abi; set e.g. 620.73.04 on 620 userspace hosts)");
 
+extern bool nv_rs_sysmem_pool_push(void *page);
+extern void *nv_rs_sysmem_pool_pop(void);
+extern void *nv_rs_sysmem_pool_pop_for_trim(u64 retain_pages);
+extern u64 nv_rs_sysmem_pool_len(void);
+extern void nv_rs_sysmem_pool_release_storage(void);
+
 static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
-static LIST_HEAD(nv_rs_sysmem_pool);
-static unsigned long nv_rs_sysmem_pool_pages;
 
 #ifdef CONFIG_PROC_FS
 static struct proc_dir_entry *nv_rs_proc_nvidia;
@@ -432,48 +435,44 @@ static inline void nv_rs_proc_init(void) {}
 static inline void nv_rs_proc_exit(void) {}
 #endif
 
-static struct page *nv_rs_sysmem_pool_pop(void)
+static struct page *nv_rs_sysmem_pool_pop_page(void)
 {
-    struct page *page = NULL;
+    struct page *page;
+
     mutex_lock(&nv_rs_sysmem_pool_lock);
-    if (!list_empty(&nv_rs_sysmem_pool)) {
-        page = list_first_entry(&nv_rs_sysmem_pool, struct page, lru);
-        list_del_init(&page->lru);
-        nv_rs_sysmem_pool_pages--;
-    }
+    page = (struct page *)nv_rs_sysmem_pool_pop();
     mutex_unlock(&nv_rs_sysmem_pool_lock);
     if (page)
         clear_highpage(page);
     return page;
 }
 
-static void nv_rs_sysmem_pool_push(struct page *page)
+static void nv_rs_sysmem_pool_push_page(struct page *page)
 {
+    bool pooled;
+
     mutex_lock(&nv_rs_sysmem_pool_lock);
-    list_add(&page->lru, &nv_rs_sysmem_pool);
-    nv_rs_sysmem_pool_pages++;
+    pooled = nv_rs_sysmem_pool_push(page);
     mutex_unlock(&nv_rs_sysmem_pool_lock);
+    if (!pooled)
+        __free_page(page);
 }
 
 /*
  * Trim pooled system memory pages down to at most retain_pages order-0 pages.
- * Runs outside nv_rs_rmapi_lock in a sleepable context.
+ * Runs outside nv_rs_rmapi_lock in a sleepable context; pool ordering lives in
+ * Rust (`SysmemPagePool` in `src/nvidia/src/rmapi/alloc_registry.rs`).
  */
 static void nv_rs_rmapi_trim_page_pools(unsigned long retain_pages)
 {
-    LIST_HEAD(reclaim);
-    struct page *page, *tmp;
+    for (;;) {
+        struct page *page;
 
-    mutex_lock(&nv_rs_sysmem_pool_lock);
-    while (nv_rs_sysmem_pool_pages > retain_pages && !list_empty(&nv_rs_sysmem_pool)) {
-        page = list_last_entry(&nv_rs_sysmem_pool, struct page, lru);
-        list_move(&page->lru, &reclaim);
-        nv_rs_sysmem_pool_pages--;
-    }
-    mutex_unlock(&nv_rs_sysmem_pool_lock);
-
-    list_for_each_entry_safe(page, tmp, &reclaim, lru) {
-        list_del_init(&page->lru);
+        mutex_lock(&nv_rs_sysmem_pool_lock);
+        page = (struct page *)nv_rs_sysmem_pool_pop_for_trim((u64)retain_pages);
+        mutex_unlock(&nv_rs_sysmem_pool_lock);
+        if (!page)
+            break;
         __free_page(page);
     }
 }
@@ -667,7 +666,7 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc)
         int retain_mb = READ_ONCE(system_memory_pool_retain_mb);
         for (index = 0; index < alloc->count; index++) {
             if (retain_mb != 0)
-                nv_rs_sysmem_pool_push(alloc->pages[index]);
+                nv_rs_sysmem_pool_push_page(alloc->pages[index]);
             else
                 __free_page(alloc->pages[index]);
         }
@@ -703,7 +702,7 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
 
     if (!count || !token || (address & (PAGE_SIZE - 1)))
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    pool = READ_ONCE(nv_rs_sysmem_pool_pages);
+    pool = nv_rs_sysmem_pool_len();
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     ok = nv_rs_alloc_reg_can_admit(count, true, pool,
                                    nv_rs_rmapi_total_max_pages(),
@@ -770,7 +769,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         return NV_RS_STATUS_INVALID_ARGUMENT;
     if (page != PAGE_SIZE || (contiguous && count != 1))
         return NV_RS_STATUS_NOT_SUPPORTED;
-    pool = READ_ONCE(nv_rs_sysmem_pool_pages);
+    pool = nv_rs_sysmem_pool_len();
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     ok = nv_rs_alloc_reg_can_admit(count, false, pool,
                                    nv_rs_rmapi_total_max_pages(),
@@ -782,7 +781,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     if (!alloc)
         return NV_RS_STATUS_NO_MEMORY;
     for (index = 0; index < count; index++) {
-        alloc->pages[index] = nv_rs_sysmem_pool_pop();
+        alloc->pages[index] = nv_rs_sysmem_pool_pop_page();
         if (!alloc->pages[index])
             alloc->pages[index] = alloc_page(GFP_KERNEL | __GFP_ZERO);
         if (!alloc->pages[index]) {
@@ -2160,6 +2159,9 @@ void nv_rs_rmapi_node_exit(void)
     }
     nv_rs_rmapi_close(nv_rs_rmapi_state, U64_MAX);
     nv_rs_rmapi_trim_page_pools(0);
+    mutex_lock(&nv_rs_sysmem_pool_lock);
+    nv_rs_sysmem_pool_release_storage();
+    mutex_unlock(&nv_rs_sysmem_pool_lock);
     kvfree(nv_rs_rmapi_state);
     nv_rs_rmapi_state = NULL;
     if (atomic64_read(&nv_rs_rmapi_kvalloc_live) != 0)
