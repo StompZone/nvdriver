@@ -59,6 +59,17 @@ const GA10X: GspBootUcode = GspBootUcode {
 pub const BOOTER_LOAD_GA102: &[u8] = include_bytes!("ucode/booter_load_ga102.bin");
 pub const BOOTER_UNLOAD_GA102: &[u8] = include_bytes!("ucode/booter_unload_ga102.bin");
 
+/// The generic falcon bootloader NVIDIA runs FWSEC v2 through on Turing ("boot with loader"):
+/// `ksec2GetGenericBlUcode_TU102` (580.178.04 `sec2/arch/turing/kernel_sec2_tu102.c:173`) returns the image and
+/// `RM_FLCN_BL_DESC` of `g_bindata_ksec2GetBinArchiveBlUcode_TU102.c` (`kernel/inc/sec2/bin/g_sec2_bl_gp10x.h`,
+/// 768 bytes deflate-compressed; MIT, the notice in `licenses/generic-bl-tu102-mit.txt`). The descriptor is
+/// `{ blStartTag 0xfd, blDmemDescLoadOff 0, { blCodeOffset 0, blCodeSize 0x200, blDataOffset 0x200,
+/// blDataSize 0x100 } }`. Its first 0x200 bytes equal the code of linux-firmware's `nvidia/*/acr/bl.bin`, which
+/// nouveau's `nvkm_gsp_fwsec_v2` loads for the same purpose.
+pub const GENERIC_BL_TU102: &[u8] = include_bytes!("ucode/generic_bl_tu102.bin");
+pub const GENERIC_BL_TU102_START_TAG: u32 = 0xfd;
+pub const GENERIC_BL_TU102_CODE_SIZE: u32 = 0x200;
+
 /// Returns the bootloader ucode for a firmware family, or `None` when this tree does
 /// not carry an embedded image for that family (use [`bootloader_firmware_name`] to load
 /// via `request_firmware` from `/lib/firmware/nvidia/`).
@@ -139,6 +150,18 @@ pub const fn scrubber_firmware_name(family: GspFirmwareChipFamily) -> Option<&'s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_bl_matches_580_bindata() {
+        assert_eq!(GENERIC_BL_TU102.len(), 768);
+        // first and last code words of the decoded g_sec2_bl_gp10x.h; the code ends well inside 0x200
+        assert_eq!(
+            &GENERIC_BL_TU102[..8],
+            &[0xd0, 0x00, 0x40, 0x00, 0x00, 0xfe, 0x04, 0x00]
+        );
+        assert!(GENERIC_BL_TU102[0x170..].iter().all(|&b| b == 0));
+        assert_eq!(GENERIC_BL_TU102_START_TAG << 8, 0xfd00);
+    }
 
     #[test]
     fn turing_bootloader_matches_580_bindata() {

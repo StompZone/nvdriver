@@ -360,7 +360,8 @@ impl HsUcode {
     }
 }
 
-/// FWSEC in the VBIOS (`FALCON_UCODE_DESC_V3`): its layout and where image, signatures and DMEM interface are.
+/// FWSEC in the VBIOS (`FALCON_UCODE_DESC_V3`, or `FALCON_UCODE_DESC_V2` on Turing): its layout and where image,
+/// signatures and DMEM interface are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fwsec {
     pub ucode: HsUcode,
@@ -371,13 +372,154 @@ pub struct Fwsec {
     pub rom_sigs: u32,
     /// DMEM offset of the application interface table.
     pub interface: u32,
+    /// `FALCON_UCODE_DESC` version: 3 (GA10x+, boot ROM) or 2 (Turing, boot with loader).
+    pub version: u8,
+    /// Offset of the DMEM contents from `rom_image` (v3: IMEMLoadSize; v2: DMEMOffset).
+    pub rom_dmem_off: u32,
+    /// v2 only: the Turing "boot with loader" layout (NVIDIA `KernelGspFlcnUcodeBootWithLoader`).
+    pub tu: TuHsLayout,
+}
+
+/// How a heavy-secure ucode starts on a Turing falcon (NVIDIA `KernelGspFlcnUcode.bootType`).
+pub const TU_BOOT_NONE: u8 = 0;
+/// `KGSP_FLCN_UCODE_BOOT_WITH_LOADER`: the generic falcon bootloader DMAs code and data (FWSEC v2).
+pub const TU_BOOT_WITH_LOADER: u8 = 1;
+/// `KGSP_FLCN_UCODE_BOOT_DIRECT`: IMEM and DMEM written by PIO, BOOTVEC 0 (Booter Load / Unload).
+pub const TU_BOOT_DIRECT: u8 = 2;
+
+/// A Turing heavy-secure ucode layout, named as NVIDIA's `KernelGspFlcnUcodeBootWithLoader` /
+/// `KernelGspFlcnUcodeBootDirect` (580.178.04 `kernel_gsp_fwsec.c:706` `s_vbiosFillFlcnUcodeFromDescV2`,
+/// `kernel_gsp_booter.c:377`). All offsets are into the system-memory buffer built for the ucode.
+///
+/// - With loader: the buffer is `[code region (IMEM image at imem_ns_pa), aligned to 256][data region]`;
+///   `data_offset` is where the data region starts (the bootloader's `dataDmaBase`).
+/// - Direct: the buffer is the booter image; `imem_ns_pa` / `imem_sec_pa` / `data_offset` are its
+///   `os_code_offset` / `app[0].offset` / `os_data_offset`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TuHsLayout {
+    pub kind: u8,
+    pub imem_ns_pa: u32,
+    pub imem_ns_size: u32,
+    pub imem_sec_pa: u32,
+    pub imem_sec_size: u32,
+    /// Total IMEM bytes (`imem_ns_size + imem_sec_size` as stored).
+    pub imem_size: u32,
+    pub data_offset: u32,
+    pub dmem_pa: u32,
+    /// DMEM bytes as stored (unaligned for FWSEC v2: the loader's `dataSize`).
+    pub dmem_size: u32,
+    pub code_entry: u32,
 }
 
 pub const FWSEC_SIG_BYTES: u32 = 96 * 4;
 pub const FWSEC_CMD_FRTS: u32 = 0x15;
 pub const FWSEC_CMD_SB: u32 = 0x19;
 
+/// Parses FWSEC's descriptor: v3 (GA10x and later) as before, v2 (Turing) through [`parse_fwsec_v2`].
 pub fn parse_fwsec(rom: &[u8], v: &VbiosFwsec) -> Result<Fwsec> {
+    let hdr = rd32(rom, v.desc as usize)?;
+    if hdr & 1 != 0 && (hdr >> 8) & 0xff == 2 {
+        return parse_fwsec_v2(rom, v);
+    }
+    parse_fwsec_v3(rom, v)
+}
+
+/// `FALCON_UCODE_DESC_V2` (580.178.04 `kernel_gsp_fwsec.c:158`, 60 bytes, `"15d"`) as NVIDIA
+/// `s_vbiosFillFlcnUcodeFromDescV2` (`kernel_gsp_fwsec.c:706-866`) and nouveau `nvkm_gsp_fwsec_v2` read it.
+///
+/// The image follows the descriptor (`desc + size`): IMEM (`IMEMLoadSize`, non-secure first, the last
+/// `IMEMSecSize` bytes secure), DMEM at `DMEMOffset`. v2 FWSEC is pre-signed: no signatures, no fuse choice.
+/// Layouts where NVIDIA's and nouveau's address arithmetic would disagree (any non-zero physical or virtual base,
+/// a secure part that does not directly follow the non-secure part, unaligned blocks) are refused instead of
+/// guessed.
+pub fn parse_fwsec_v2(rom: &[u8], v: &VbiosFwsec) -> Result<Fwsec> {
+    let d = v.desc as usize;
+    let hdr = rd32(rom, d)?;
+    let size = hdr >> 16;
+    if hdr & 1 == 0 || (hdr >> 8) & 0xff != 2 || size < 60 {
+        return Err(Error::Unsupported);
+    }
+    let f = |i: usize| rd32(rom, d + 4 * i);
+    let virtual_entry = f(3)?;
+    let interface = f(4)?;
+    let imem_phys = f(5)?;
+    let imem_load = f(6)?;
+    let imem_virt = f(7)?;
+    let imem_sec_base = f(8)?;
+    let imem_sec_size = f(9)?;
+    let dmem_offset = f(10)?;
+    let dmem_phys = f(11)?;
+    let dmem_load = f(12)?;
+    if imem_phys != 0 || imem_virt != 0 || dmem_phys != 0 || virtual_entry != 0 {
+        return Err(Error::Unsupported);
+    }
+    let imem_ns_size = imem_load
+        .checked_sub(imem_sec_size)
+        .ok_or(Error::BadLayout)?;
+    // imemSecPa = IMEMSecBase - IMEMVirtBase + IMEMPhysBase (NVIDIA) = IMEMSecBase (nouveau) here
+    if imem_load == 0
+        || imem_sec_size == 0
+        || dmem_load == 0
+        || imem_ns_size & 0xff != 0
+        || imem_sec_base != imem_ns_size
+        || imem_sec_size & 3 != 0
+        || dmem_load & 3 != 0
+        || dmem_offset & 0xff != 0
+        || dmem_offset < imem_load
+        || imem_load > 0x10_0000
+        || dmem_load > 0x10_0000
+    {
+        return Err(Error::BadLayout);
+    }
+    let rom_image = v.desc.checked_add(size).ok_or(Error::Truncated)?;
+    let rom_image_len = dmem_offset.checked_add(dmem_load).ok_or(Error::Truncated)?;
+    span(rom, rom_image as usize, rom_image_len as usize)?;
+    if interface >= dmem_load {
+        return Err(Error::BadLayout);
+    }
+    let code_aligned = align_up(u64::from(imem_load), 256) as u32;
+    let data_aligned = align_up(u64::from(dmem_load), 256) as u32;
+    let tu = TuHsLayout {
+        kind: TU_BOOT_WITH_LOADER,
+        imem_ns_pa: 0,
+        imem_ns_size,
+        imem_sec_pa: imem_sec_base,
+        imem_sec_size: align_up(u64::from(imem_sec_size), 256) as u32,
+        imem_size: imem_load,
+        data_offset: code_aligned,
+        dmem_pa: 0,
+        dmem_size: dmem_load,
+        code_entry: 0,
+    };
+    // the secure block NVIDIA rounds up must still fit the code region
+    if u64::from(tu.imem_sec_pa) + u64::from(tu.imem_sec_size) > u64::from(code_aligned) {
+        return Err(Error::BadLayout);
+    }
+    let ucode = HsUcode {
+        image_len: code_aligned
+            .checked_add(data_aligned)
+            .ok_or(Error::BadLayout)?,
+        imem_base_img: 0,
+        imem_base: 0,
+        imem_size: imem_load,
+        dmem_base_img: code_aligned,
+        dmem_base: 0,
+        dmem_size: dmem_load,
+        ..HsUcode::default()
+    };
+    Ok(Fwsec {
+        ucode,
+        rom_image,
+        rom_image_len,
+        rom_sigs: 0,
+        interface,
+        version: 2,
+        rom_dmem_off: dmem_offset,
+        tu,
+    })
+}
+
+fn parse_fwsec_v3(rom: &[u8], v: &VbiosFwsec) -> Result<Fwsec> {
     let d = v.desc as usize;
     let hdr = rd32(rom, d)?;
     let size = hdr >> 16;
@@ -431,6 +573,9 @@ pub fn parse_fwsec(rom: &[u8], v: &VbiosFwsec) -> Result<Fwsec> {
         rom_image_len,
         rom_sigs,
         interface,
+        version: 3,
+        rom_dmem_off: imem_load,
+        tu: TuHsLayout::default(),
     })
 }
 
@@ -549,6 +694,94 @@ pub fn parse_booter(blob: &[u8]) -> Result<Booter> {
     })
 }
 
+/// A Turing Booter (TU10x / TU11x): the same file as [`parse_booter`] reads, booted "direct" on SEC2.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BooterTu {
+    pub booter: Booter,
+    /// NVIDIA `KernelGspFlcnUcodeBootDirect` (`kernel_gsp_booter.c:377-388`): image offsets of the non-secure code
+    /// (`osCodeOffset`), the secure application (`appCodeOffset`) and DMEM (`osDataOffset`), `dmemPa` 0.
+    pub tu: TuHsLayout,
+    /// The production signature written at `booter.ucode.sig_base_img`.
+    pub sig_index: u32,
+}
+
+/// The Booter signature NVIDIA picks on Turing (`s_patchBooterUcodeSignature`, kernel_gsp_booter.c:132-170) with
+/// `ksec2ReadUcodeFuseVersion` = 0 for TU102..TU117 (`ksec2ReadUcodeFuseVersion_b2b553`,
+/// generated/g_kernel_sec2_nvoc.c:613-615): one signature -> 0, otherwise `numSigs - 1 - 0`. No fuse register is
+/// read (the GA10x FPF fuse at 0x824140.. is not defined on Turing).
+pub fn tu_booter_signature_index(sig_count: u32) -> Result<u32> {
+    match sig_count {
+        0 => Err(Error::BadLayout),
+        1 => Ok(0),
+        n => Ok(n - 1),
+    }
+}
+
+/// Parses a Booter Load / Unload for Turing's boot-direct start (NVIDIA `s_prepareHsFalconDirect`; nouveau
+/// `tu102_gsp_booter_ctor` + `gm200_flcn_fw_load`). `nvfw_hs_load_header_v2`: os_code_offset +0, os_code_size +4,
+/// os_data_offset +8, os_data_size +12, num_apps +16, app[0].offset +20, app[0].size +24. Refused unless the
+/// non-secure code is at 0 and the application directly follows it block-aligned (where NVIDIA's IMEM placement,
+/// nouveau's and the image agree), and every segment lies inside the image.
+pub fn parse_booter_tu102(blob: &[u8]) -> Result<BooterTu> {
+    let booter = parse_booter(blob)?;
+    let hs = rd32(blob, 12)? as usize;
+    let lh = rd32(blob, hs + 28)? as usize;
+    let os_code_off = rd32(blob, lh)?;
+    let os_code_size = rd32(blob, lh + 4)?;
+    let os_data_off = rd32(blob, lh + 8)?;
+    let os_data_size = rd32(blob, lh + 12)?;
+    let num_apps = rd32(blob, lh + 16)?;
+    let app_off = rd32(blob, lh + 20)?;
+    let app_size = rd32(blob, lh + 24)?;
+    let img = u64::from(booter.ucode.image_len);
+    let end = |o: u32, s: u32| u64::from(o) + u64::from(s);
+    if num_apps == 0
+        || os_code_off != 0
+        || os_code_size == 0
+        || os_code_size & 0xff != 0
+        || app_off != os_code_size
+        || app_size == 0
+        || app_size & 3 != 0
+        || os_data_size == 0
+        || os_data_size & 3 != 0
+        || end(os_code_off, os_code_size) > img
+        || end(app_off, app_size) > img
+        || end(os_data_off, os_data_size) > img
+        || booter.ucode.sig_base_img < os_data_off
+        || end(booter.ucode.sig_base_img, booter.ucode.sig_size) > end(os_data_off, os_data_size)
+    {
+        return Err(Error::BadLayout);
+    }
+    let sig_index = tu_booter_signature_index(booter.ucode.sig_count)?;
+    Ok(BooterTu {
+        booter,
+        tu: TuHsLayout {
+            kind: TU_BOOT_DIRECT,
+            imem_ns_pa: os_code_off,
+            imem_ns_size: os_code_size,
+            imem_sec_pa: app_off,
+            imem_sec_size: app_size,
+            imem_size: os_code_size.saturating_add(app_size),
+            data_offset: os_data_off,
+            dmem_pa: 0,
+            dmem_size: os_data_size,
+            code_entry: 0,
+        },
+        sig_index,
+    })
+}
+
+/// The GSP-RM WPR heap on TU10x / TU11x (and GA100): LibOS2, so no OS carveout (`kgspGetFwHeapParamOsCarveoutSize_397f70`
+/// = 0, `kgspGetLibosVersion_5bf0ec` = 2), base 8 MiB (`GSP_FW_HEAP_PARAM_BASE_RM_SIZE_TU10X`), 96 KiB per GiB of FB,
+/// 2048 channels x 48 KiB, clamped to [64, 256] MiB (`kgspGetMinWprHeapSizeMB_7185bf`, `kgspGetMaxWprHeapSizeMB_ad4e6a`):
+/// 580.178.04 `kernel_gsp.c` `kgspCalculateFwHeapSize` (around :5583), `inc/kernel/gpu/gsp/gsp_fw_heap.h`. Nouveau
+/// uses the same numbers for its LibOS2 chips.
+pub fn wpr_heap_tu102(fb_size: u64) -> u64 {
+    let gb = fb_size.div_ceil(1 << 30);
+    ((8u64 << 20) + align_up((96u64 << 10) * gb, 1 << 20) + align_up((48u64 << 10) * 2048, 1 << 20))
+        .clamp(64 << 20, 256 << 20)
+}
+
 // ---- FB layout (nouveau tu102_gsp_oneinit / r535_gsp_oneinit for GA102) ----
 
 /// The FB regions of a GA10x GSP-RM boot: VGA workspace, FRTS, and the WPR2 contents below it.
@@ -623,6 +856,11 @@ impl FbLayout {
             + align_up((96u64 << 10) * gb, 1 << 20)
             + align_up((48u64 << 10) * 2048, 1 << 20))
         .max(88 << 20);
+        self.place_wpr2_with_heap(boot_size, elf_size, heap)
+    }
+
+    /// [`Self::place_wpr2`] with the heap size given (Turing: [`wpr_heap_tu102`]).
+    pub fn place_wpr2_with_heap(&mut self, boot_size: u64, elf_size: u64, heap: u64) -> Result<()> {
         self.boot_size = boot_size;
         self.boot_addr = align_down(
             self.frts_addr
@@ -1497,3 +1735,7 @@ mod tests {
         assert_eq!(main_ctx_buffer_size(0x9_d800, 64, false), 0x9_d800);
     }
 }
+
+#[cfg(test)]
+#[path = "ga10x_gsp_turing_tests.rs"]
+mod turing_tests;

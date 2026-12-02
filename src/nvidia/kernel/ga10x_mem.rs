@@ -67,6 +67,11 @@ pub(crate) struct Ga10xMem {
     pub int_peak: u64,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
+    /// A TU10x / TU11x GPU: its engines are exposed by NVIDIA's rule for a Turing (`gsp_split_turing`).
+    pub turing: bool,
+    /// Turing: `NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS.stubbedCeMask` (bit i: COPYi has no physical engine), with
+    /// the copy engines GSP-RM gave no runlist added.
+    pub ce_stubbed: u32,
 }
 
 impl Ga10xMem {
@@ -288,7 +293,8 @@ impl Ga10xMem {
         let len = self
             .bar1_size
             .min(fw::align_up(self.info.fb_length, 512 << 20));
-        let n_pd0 = (len >> 29) as usize; // one PD0 (256 x 2 MiB) per 512 MiB
+        // one PD0 (256 x 2 MiB) per 512 MiB, rounded up: 256 MiB BAR1 (e.g. TU116 without ReBAR) needs one partial PD0
+        let n_pd0 = ((len + (512 << 20) - 1) >> 29) as usize;
         if n_pd0 == 0 || len > (512 << 30) {
             return Err(EINVAL);
         }
@@ -463,6 +469,15 @@ impl Ga10xMem {
     /// 0x13, NVENC0 0x1b, SW 0x22, SEC2 0x26, OFA 0x33). NVIDIA's kernel side exposes all but SEC2 and COPY4 (its
     /// GET_ENGINES_V2 and CE_GET_ALL_CAPS answers on this card; CE4 work faults with RC 71 when a client uses it).
     pub fn engine_exposed(&self, t: u32) -> bool {
+        if self.turing {
+            // TU1xx: every engine with a class (no SEC2 class) but the copy engines GSP-RM reports stubbed
+            // (`kceUpdateClassDB_KERNEL`, `gpuUpdateEngineTable_IMPL`); COPY4 is a real engine on a TU116
+            return nv_rs_core::gpu::gsp_split_turing::engine_exposed(
+                &self.info.engine_caps,
+                self.ce_stubbed,
+                t,
+            );
+        }
         if t == 0x26 || t == 0xd || t >= 96 {
             return false;
         }

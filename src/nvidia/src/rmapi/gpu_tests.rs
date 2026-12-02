@@ -3330,3 +3330,104 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         Some(gb203_id)
     );
 }
+
+/// A GTX 1660 SUPER (TU116, PMC_BOOT_0 0x168000a1), run by GSP-RM on the split-RM path.
+fn tu116(minor: u32) -> Gpu {
+    let mut gpu = v100(minor);
+    gpu.card.pci_info.device_id = 0x21c4;
+    gpu.facts = Some(GpuFacts::new(0x1680_00a1, 0x21c4_10de, 0x21c4_10de, 0xa1));
+    gpu
+}
+
+/// CUDA's object sequence on a Turing GPU: the channel group, context share, channel, compute and copy objects live
+/// in GSP-RM, so nvdriver's own server keeps a placeholder for each handle (the kernel's gsp_route.rs makes the
+/// GSP-RM object). A group that falls through to the native constructor, which has no engine on a GSP-RM GPU, is
+/// NV_ERR_NOT_SUPPORTED: the "RM_ALLOC class=0xa06c status=0x56" a TU116 gave on hardware before its classes were
+/// placeholders.
+#[test]
+fn turing_gsp_objects_get_placeholders_and_other_gpus_keep_their_constructors() {
+    let who = caller(0, false, 1);
+    let devices = |gpu: Gpu| {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let client = root(&mut node, &who);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(st, 0);
+        let (st, _subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+        (node, device)
+    };
+    let zeros = [0u8; 0x200];
+    // NV0005_ALLOC_PARAMETERS of an event on an object of the caller's own client (hParentClient)
+    let mut event_params = [0u8; 0x200];
+    event_params[0..4].copy_from_slice(&0xc1d0_0000u32.to_le_bytes());
+
+    let (mut node, device) = devices(tu116(0));
+    assert!(node
+        .gpus
+        .facts_mut(0xb300)
+        .is_some_and(|f| f.is_gsp_rm() && !f.is_ga10x()));
+    let (st, group) = alloc(&mut node, &who, device, 0xa06c, &zeros);
+    assert_eq!(st, 0, "KEPLER_CHANNEL_GROUP_A on a TU116");
+    let (st, _share) = alloc(&mut node, &who, group, 0x9067, &zeros);
+    assert_eq!(st, 0, "FERMI_CONTEXT_SHARE_A");
+    let (st, channel) = alloc(&mut node, &who, group, 0xc46f, &zeros);
+    assert_eq!(st, 0, "TURING_CHANNEL_GPFIFO_A");
+    for class in [0xc5c0u32, 0xc5b5, 0xc597] {
+        let (st, _) = alloc(&mut node, &who, channel, class, &zeros);
+        assert_eq!(st, 0, "class {class:#x} under a Turing channel");
+    }
+    // each is a plain child (`Kind::BinaryApi`): nothing of the native channel table is behind the handles
+    for handle in [group, channel] {
+        assert!(node
+            .classes
+            .find(0xc1d0_0000, handle)
+            .is_some_and(|e| e.kind == Kind::BinaryApi));
+    }
+    // an event below a GSP-RM object is GSP-RM's too (gsp_route.rs forwards it): a placeholder, as on a GA102
+    let (st, event) = alloc(&mut node, &who, channel, 0x79, &event_params);
+    assert_eq!(st, 0, "NV01_EVENT_OS_EVENT under a Turing channel");
+    assert!(node
+        .classes
+        .find(0xc1d0_0000, event)
+        .is_some_and(|e| e.kind == Kind::BinaryApi));
+    // the usermode window stays the kernel side's own register window (NV_VIRTUAL_FUNCTION + 0x30000)
+    let (st, _) = alloc(&mut node, &who, device, 0xc461, &zeros);
+    assert_ne!(st, status::NOT_SUPPORTED.0);
+
+    // a GV100 keeps its own constructor: with no engine behind the test node the group is NOT_SUPPORTED, which is
+    // what a Turing got before
+    let (mut node, device) = devices(v100(0));
+    assert!(node
+        .gpus
+        .facts_mut(0xb300)
+        .is_some_and(|f| !f.is_gsp_rm() && !f.is_ga10x()));
+    assert_eq!(
+        alloc(&mut node, &who, device, 0xa06c, &zeros).0,
+        status::NOT_SUPPORTED.0
+    );
+
+    // a GA102: its group, channel and events are placeholders as before
+    let mut ga102 = v100(0);
+    ga102.facts = Some(GpuFacts::new(0x1720_00a1, 0x2204_10de, 0x2204_10de, 0xa1));
+    let (mut node, device) = devices(ga102);
+    assert!(node
+        .gpus
+        .facts_mut(0xb300)
+        .is_some_and(|f| f.is_ga10x() && f.is_gsp_rm()));
+    let (st, group) = alloc(&mut node, &who, device, 0xa06c, &zeros);
+    assert_eq!(st, 0);
+    let (st, channel) = alloc(&mut node, &who, group, 0xc56f, &zeros);
+    assert_eq!(st, 0);
+    assert!(node
+        .classes
+        .find(0xc1d0_0000, channel)
+        .is_some_and(|e| e.kind == Kind::BinaryApi));
+    let (st, event) = alloc(&mut node, &who, channel, 0x79, &event_params);
+    assert_eq!(st, 0);
+    assert!(node
+        .classes
+        .find(0xc1d0_0000, event)
+        .is_some_and(|e| e.kind == Kind::BinaryApi));
+}

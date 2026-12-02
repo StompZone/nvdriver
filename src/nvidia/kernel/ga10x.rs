@@ -399,6 +399,27 @@ impl Ga10xGpu {
         );
         Ok(())
     }
+    /// Turing: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's internal
+    /// subdevice, as NVIDIA's kernel side does when it loads its copy engines (`kceStateLoad_GP100` ->
+    /// `kceTopLevelPceLceMappingsUpdate_IMPL` -> `kceUpdateClassDB_KERNEL`, `kernel_ce.c:618`): the copy engines
+    /// without a physical engine are not exposed. A refusal leaves every copy engine of `engineCaps` exposed.
+    #[inline(never)]
+    fn ce_class_db(&mut self) {
+        let mut p = [0u8; 4];
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        let r = self.rm_control(c, s, 0x2080_2a06, &mut p);
+        if r == Ok(0) {
+            self.mem.ce_stubbed = u32::from_le_bytes(p);
+        }
+        ga10x_gsp::note(
+            self.pci,
+            b"tu: CE class DB (stubbed CE mask, status, error), engineCaps[0]\0",
+            u64::from(self.mem.ce_stubbed),
+            u64::from(r.unwrap_or(u32::MAX)),
+            r.err().unwrap_or(0) as u64,
+            u64::from(self.mem.info.engine_caps[0]),
+        );
+    }
     #[inline(never)]
     fn boot_rm(&mut self) -> Result<(), i32> {
         let info = self.static_info()?;
@@ -407,6 +428,8 @@ impl Ga10xGpu {
             return Err(ENODEV);
         }
         self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1])?;
+        self.mem.turing = self.boot_id().arch_family()
+            == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
         ga10x_gsp::note(
             self.pci,
             b"heap split: user video memory to, kernel-side from, to\0",
@@ -419,6 +442,28 @@ impl Ga10xGpu {
         self.sys.open(self.pci)?;
         self.gr_buffer_info()?;
         self.device_info()?;
+        if self.mem.turing {
+            self.ce_class_db();
+            let valid = self
+                .runlist_valid
+                .iter()
+                .enumerate()
+                .fold(0u64, |m, (i, &v)| m | u64::from(v) << i);
+            // a copy engine without a runlist has no work-submit token: not offered to clients
+            self.mem.ce_stubbed = nv_rs_core::gpu::gsp_split_turing::stubbed_without_runlist(
+                self.mem.ce_stubbed,
+                &self.mem.info.engine_caps,
+                valid,
+            );
+            ga10x_gsp::note(
+                self.pci,
+                b"tu: runlists COPY0, COPY1, COPY4; copy engines not exposed (mask)\0",
+                u64::from(self.runlist[9]),
+                u64::from(self.runlist[0xa]),
+                u64::from(self.runlist[0xd]),
+                u64::from(self.mem.ce_stubbed),
+            );
+        }
         // events are an optimization (libcuda falls back to its own timeouts): a failure only turns them off
         if let Err(e) = crate::ga10x_events::setup(self) {
             ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
