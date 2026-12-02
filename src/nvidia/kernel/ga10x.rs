@@ -85,6 +85,13 @@ pub(crate) struct Ga10xGpu {
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
+    /// Power monitor channel mask (`0x2080_a612` `+0x008`) and TGP policy index (`0x2080_a618` `+0x028`).
+    pub pwr_channel_mask: u32,
+    pub pwr_tgp_policy_idx: u8,
+    pub pwr_tgp_valid: bool,
+    /// Boot-discovered thermal limits (`0x2080_8546`: slowdown `0x0d`, shutdown `0x16`).
+    pub hwmon_temp_max_c: u32,
+    pub hwmon_temp_crit_c: u32,
 }
 
 const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;
@@ -419,11 +426,187 @@ impl Ga10xGpu {
         self.sys.open(self.pci)?;
         self.gr_buffer_info()?;
         self.device_info()?;
+        self.init_telemetry();
         // events are an optimization (libcuda falls back to its own timeouts): a failure only turns them off
         if let Err(e) = crate::ga10x_events::setup(self) {
             ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
         }
         Ok(())
+    }
+
+    /// Best-effort discovery of PMGR channel mask, TGP policy index, and thermal slowdown/shutdown
+    /// limits on GSP-RM's internal subdevice so hwmon has accurate hardware limits right at boot.
+    #[inline(never)]
+    fn init_telemetry(&mut self) {
+        use nv_rs_core::rmapi::nvml_ctrl;
+        let Ok(mut p) = crate::ga10x_mem::params(11680) else {
+            return;
+        };
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+
+        // Probe 0x2080_a61f (NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET, 8 bytes)
+        // using semantic policy indices (0x08 = TGP limit on Ampere+, 0x01/0x00 = TGP/RTP fallback).
+        for idx in [0x08u8, 0x01u8, 0x00u8] {
+            let b = &mut p.get()[..8];
+            fw::zero(b);
+            b[0] = idx;
+            match self.rm_control(c, s, 0x2080_a61f, b) {
+                Ok(0) if nvml_ctrl::parse_pmgr_pwr_limit_mw(b).is_some() => {
+                    self.pwr_tgp_policy_idx = idx;
+                    self.pwr_tgp_valid = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+        // 0x2080_a612 NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO (11680 bytes): channelMask at +0x008.
+        {
+            let b = &mut p.get()[..11680];
+            fw::zero(b);
+            match self.rm_control(c, s, 0x2080_a612, b) {
+                Ok(0) => self.pwr_channel_mask = fw::rd32(b, 0x008).unwrap_or(0),
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+        // 0x2080_8546 thermal slowdown (0x0d) and shutdown (0x16) limits (24 bytes).
+        for ev in [0x0du8, 0x16u8] {
+            let b = &mut p.get()[..24];
+            fw::zero(b);
+            b[0] = ev;
+            match self.rm_control(c, s, 0x2080_8546, b) {
+                Ok(0) => {
+                    if let Some((id, temp_c)) = nvml_ctrl::parse_thermal_event_temp_c(b) {
+                        if id == 0x0d {
+                            self.hwmon_temp_max_c = temp_c;
+                        } else if id == 0x16 {
+                            self.hwmon_temp_crit_c = temp_c;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Queries live temperature, power draw, power cap, clocks, and utilization from GSP-RM's
+    /// internal subdevice and publishes them to `GpuFacts` and `/sys/class/hwmon`.
+    /// Stops the batch immediately on a GSP transport error while still publishing collected
+    /// readings; explicit RM control-status errors continue to remaining sensors.
+    /// Caller must hold the RM API node's lock.
+    #[inline(never)]
+    fn poll_telemetry_locked(&mut self, include_thermal_limits: bool) {
+        use nv_rs_core::rmapi::nvml_ctrl;
+        let Ok(mut p) = crate::ga10x_mem::params(16916) else {
+            return;
+        };
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+
+        let mut temp_c = None;
+        let mut gpc_khz = None;
+        let mut mclk_khz = None;
+        let mut gpu_util = None;
+        let mut mem_util = None;
+        let mut power_mw = None;
+        let mut power_cap_mw = 0u32;
+        let mut transport_ok = true;
+
+        // 0x2080_0513 NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 (1432 bytes): opcode 0x1500 arg 0.
+        if transport_ok {
+            let b = &mut p.get()[..1432];
+            fw::zero(b);
+            let _ = fw::wr32(b, 0, 1);
+            let _ = fw::wr32(b, 8, 0x2c);
+            let _ = fw::wr32(b, 20, 1);
+            let _ = fw::wr32(b, 24 + 8, 0x1500);
+            match self.rm_control(c, s, 0x2080_0513, b) {
+                Ok(0) => temp_c = nvml_ctrl::parse_thermal_system_execute_v2_temp_c(b),
+                Ok(_) => {}
+                Err(_) => transport_ok = false,
+            }
+        }
+
+        // 0x2080_9004 NV2080_CTRL_CMD_CLK_GET_INFO_V2 (1544 bytes): GPCCLK (0x1) + MCLK (0x10).
+        if transport_ok {
+            let b = &mut p.get()[..1544];
+            fw::zero(b);
+            let _ = fw::wr32(b, 4, 2);
+            let _ = fw::wr32(b, 8 + 4, 0x0000_0001);
+            let _ = fw::wr32(b, 8 + 48 + 4, 0x0000_0010);
+            match self.rm_control(c, s, 0x2080_9004, b) {
+                Ok(0) => {
+                    let (gpc, mclk) = nvml_ctrl::parse_clk_info_v2_khz(b);
+                    gpc_khz = gpc;
+                    mclk_khz = mclk;
+                }
+                Ok(_) => {}
+                Err(_) => transport_ok = false,
+            }
+        }
+
+        // 0x2080_a097 NV2080_CTRL_CMD_PERF_GET_UTILIZATION_V2 (1168 bytes): GR (0x1) + FB (0x10).
+        if transport_ok {
+            let b = &mut p.get()[..1168];
+            fw::zero(b);
+            let _ = fw::wr32(b, 0, 2);
+            let _ = fw::wr32(b, 4, 0x1);
+            let _ = fw::wr32(b, 20, 0x10);
+            match self.rm_control(c, s, 0x2080_a097, b) {
+                Ok(0) => {
+                    let (gu, mu) = nvml_ctrl::parse_perf_util_v2_pct(b);
+                    gpu_util = gu;
+                    mem_util = mu;
+                }
+                Ok(_) => {}
+                Err(_) => transport_ok = false,
+            }
+        }
+
+        // 0x2080_a613 NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS (16916 bytes): totalGpuPowermW.
+        if transport_ok {
+            let b = &mut p.get()[..16916];
+            fw::zero(b);
+            let _ = fw::wr32(b, 0x004, self.pwr_channel_mask);
+            match self.rm_control(c, s, 0x2080_a613, b) {
+                Ok(0) => power_mw = nvml_ctrl::parse_pmgr_pwr_monitor_mw(b),
+                Ok(_) => {}
+                Err(_) => transport_ok = false,
+            }
+        }
+
+        // 0x2080_a61f NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET (8 bytes).
+        if transport_ok && self.pwr_tgp_valid {
+            let b = &mut p.get()[..8];
+            fw::zero(b);
+            b[0] = self.pwr_tgp_policy_idx;
+            match self.rm_control(c, s, 0x2080_a61f, b) {
+                Ok(0) => power_cap_mw = nvml_ctrl::parse_pmgr_pwr_limit_mw(b).unwrap_or(0),
+                Ok(_) | Err(_) => {}
+            }
+        }
+
+        let (temp_max_c, temp_crit_c) = if include_thermal_limits {
+            (self.hwmon_temp_max_c, self.hwmon_temp_crit_c)
+        } else {
+            (0, 0)
+        };
+
+        unsafe {
+            crate::rmapi_node::ga10x_publish_telemetry(
+                self.gpu_id,
+                temp_c,
+                power_mw,
+                gpc_khz,
+                mclk_khz,
+                gpu_util,
+                mem_util,
+                power_cap_mw,
+                temp_max_c,
+                temp_crit_c,
+            );
+        }
     }
 
     /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
@@ -573,6 +756,21 @@ fn publish_facts(gpu_id: u32) {
     if let Some(g) = get(gpu_id) {
         let (base, last, uuid) = (g.mem.info.heap_base, g.mem.client_last, g.mem.info.uuid);
         unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid) };
+        g.poll_telemetry_locked(true);
+    }
+    unsafe { nv_rs_rmapi_node_unlock() };
+}
+
+/// On-demand rate-limited telemetry refresh invoked by `hwmon_adapter.c` on sysfs reads so
+/// pure `lm-sensors` / `btop` / `node_exporter` users get live readings without NVML polling.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_hwmon_poll(gpu_id: u32) {
+    if !is_ga10x(gpu_id) {
+        return;
+    }
+    unsafe { nv_rs_rmapi_node_lock() };
+    if let Some(g) = get(gpu_id) {
+        g.poll_telemetry_locked(false);
     }
     unsafe { nv_rs_rmapi_node_unlock() };
 }

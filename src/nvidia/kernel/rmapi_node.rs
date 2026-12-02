@@ -229,6 +229,98 @@ pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option
     }
 }
 
+/// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
+/// The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn ga10x_publish_telemetry(
+    gpu_id: u32,
+    temp_c: Option<u32>,
+    power_mw: Option<u32>,
+    gpc_khz: Option<u32>,
+    mclk_khz: Option<u32>,
+    gpu_util_pct: Option<u32>,
+    mem_util_pct: Option<u32>,
+    power_cap_mw: u32,
+    temp_max_c: u32,
+    temp_crit_c: u32,
+) {
+    unsafe {
+        #[cfg(not(test))]
+        unsafe extern "C" {
+            fn nv_rs_hwmon_update(
+                gpu_id: u32,
+                temp_c: u32,
+                power_mw: u32,
+                volt_uv: u32,
+                gpc_mhz: u32,
+                mem_mhz: u32,
+                gpu_util_pct: u32,
+                mem_util_pct: u32,
+            );
+            fn nv_rs_hwmon_set_limits(
+                gpu_id: u32,
+                power_cap_mw: u32,
+                temp_max_c: u32,
+                temp_crit_c: u32,
+            );
+            fn nv_rs_hwmon_mark_polled(gpu_id: u32);
+        }
+        if power_cap_mw != 0 || temp_max_c != 0 || temp_crit_c != 0 {
+            #[cfg(not(test))]
+            nv_rs_hwmon_set_limits(gpu_id, power_cap_mw, temp_max_c, temp_crit_c);
+        }
+        #[cfg(not(test))]
+        nv_rs_hwmon_mark_polled(gpu_id);
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        let Some(f) = (*node_ptr).gpus.facts_mut(gpu_id) else {
+            return;
+        };
+        let mut updated = false;
+        if let Some(c) = temp_c {
+            f.temp_celsius = c as i32;
+            updated = true;
+        }
+        if let Some(mw) = power_mw {
+            f.live_power_mw = mw;
+            updated = true;
+        }
+        if let Some(khz) = gpc_khz {
+            f.live_gpc_khz = khz;
+            updated = true;
+        }
+        if let Some(khz) = mclk_khz {
+            f.live_mclk_khz = khz;
+            updated = true;
+        }
+        if let Some(pct) = gpu_util_pct {
+            f.live_gpu_util_pct = pct;
+            updated = true;
+        }
+        if let Some(pct) = mem_util_pct {
+            f.live_mem_util_pct = pct;
+            updated = true;
+        }
+        if updated {
+            #[cfg(not(test))]
+            nv_rs_hwmon_update(
+                gpu_id,
+                f.temp_celsius.max(0) as u32,
+                f.live_power_mw,
+                f.live_volt_uv,
+                f.live_gpc_khz / 1000,
+                f.live_mclk_khz / 1000,
+                f.live_gpu_util_pct,
+                f.live_mem_util_pct,
+            );
+        }
+    }
+}
+
 /// Bytes of a GV100's video memory its BAR1 identity window maps from VRAM 0 (bar1_bringup's first 2 GiB - 2 MiB,
 /// or what `extend_bar1_identity_map` extended it to); 0 without a window.
 #[cfg(not(nv_rs_edu_guest))]

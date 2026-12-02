@@ -190,11 +190,16 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                 if ((pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET) ||
                     (pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET)) {
                     if (requested != old_size) {
+                        int restore_rc;
 #if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
-                        (void)pci_resize_resource(pdev, bar1, old_size, 0);
+                        restore_rc = pci_resize_resource(pdev, bar1, old_size, 0);
 #else
-                        (void)pci_resize_resource(pdev, bar1, old_size);
+                        restore_rc = pci_resize_resource(pdev, bar1, old_size);
 #endif
+                        if (restore_rc < 0)
+                            dev_warn(&pdev->dev,
+                                     "nvidia_rs: failed to restore BAR1 size %d (%d)\n",
+                                     old_size, restore_rc);
                         pci_assign_unassigned_bus_resources(pdev->bus);
                     }
                 }

@@ -3395,8 +3395,6 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-#[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
 fn effective_v100_hbm_ndiv(pci: *mut c_void) -> u8 {
     let mut dom = 0u16;
     let mut bus = 0u8;

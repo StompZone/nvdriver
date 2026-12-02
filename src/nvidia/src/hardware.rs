@@ -294,6 +294,10 @@ mod tests {
             product(0x1db5, 0x10de, 0x1249).unwrap().name,
             "Tesla V100-SXM2-32GB"
         );
+        let rtx3050m = product(0x25a2, 0x1028, 0x0b19).unwrap();
+        assert_eq!(rtx3050m.name, "NVIDIA GeForce RTX 3050 Laptop GPU");
+        assert_eq!(rtx3050m.route, Route::BothGsp);
+        assert!(pci_admitted(3, 2, 0x10de, 0x25a2, 0x1028, 0x0b19));
         assert!(product(0xffff, 0, 0).is_none());
     }
     #[test]
@@ -313,6 +317,7 @@ mod tests {
             (0, 0x1e04),       // TU102
             (2, 0x20b0),       // GA100
             (0, 0x2204),       // GA102
+            (2, 0x25a2),       // GA107M (RTX 3050 Mobile, 3D controller)
             (0, 0x2684),       // AD102
             (2, 0x2330),       // GH100
             (2, 0x2900),       // GB100

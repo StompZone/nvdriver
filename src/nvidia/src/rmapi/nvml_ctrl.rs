@@ -1344,6 +1344,124 @@ pub fn perf_pstates20_boost(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// Extracts live GPU temperature in degrees C from a successful
+/// `0x2080_0513` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`) reply.
+pub fn parse_thermal_system_execute_v2_temp_c(params: &[u8]) -> Option<u32> {
+    if params.len() < 1432 || get(params, 0) != 1 || get(params, 8) != 0x2c {
+        return None;
+    }
+    let count = (get(params, 20) as usize).min(32);
+    for i in 0..count {
+        let base = 24 + 44 * i;
+        if get(params, base) != 0 || get(params, base + 4) == 0 {
+            continue;
+        }
+        let opcode = get(params, base + 8);
+        let arg = get(params, base + 12);
+        // 0x1500 = NV2080_CTRL_THERMAL_SYSTEM_GET_CURRENT_TEMP_OPCODE (arg 0 = GPU sensor).
+        // Do not match 0x101 (GET_INFO_TARGET_TYPE) or 0x301 (GET_INFO_PROVIDER_TYPE).
+        if opcode == 0x1500 && arg == 0 {
+            let temp = get(params, base + 16);
+            if (1..=150).contains(&temp) {
+                return Some(temp);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts `(event_id, temp_c)` from a successful
+/// `0x2080_8546` (`NV2080_CTRL_CMD_THERMAL_GENERIC_CTRL` event threshold) reply.
+pub fn parse_thermal_event_temp_c(params: &[u8]) -> Option<(u8, u32)> {
+    if params.len() < 24 {
+        return None;
+    }
+    let event_id = params[0];
+    let temp_c = (get(params, 4) as i32) >> 8;
+    if (1..=150).contains(&temp_c) {
+        Some((event_id, temp_c as u32))
+    } else {
+        None
+    }
+}
+
+/// Extracts `totalGpuPowermW` from a successful
+/// `0x2080_a613` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS`) reply.
+pub fn parse_pmgr_pwr_monitor_mw(params: &[u8]) -> Option<u32> {
+    if params.len() < 16 {
+        return None;
+    }
+    let mw = get(params, 0x008);
+    if (100..=1_500_000).contains(&mw) {
+        Some(mw)
+    } else {
+        None
+    }
+}
+
+/// Extracts the active power policy limit in mW from a successful
+/// `0x2080_a61f` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`) reply.
+pub fn parse_pmgr_pwr_limit_mw(params: &[u8]) -> Option<u32> {
+    if params.len() < 8 {
+        return None;
+    }
+    let mw = get(params, 0x004);
+    if (1_000..=1_500_000).contains(&mw) {
+        Some(mw)
+    } else {
+        None
+    }
+}
+
+/// Extracts `(gpc_khz, mclk_khz)` from a successful
+/// `0x2080_9004` (`NV2080_CTRL_CMD_CLK_GET_INFO_V2`) reply.
+pub fn parse_clk_info_v2_khz(params: &[u8]) -> (Option<u32>, Option<u32>) {
+    if params.len() < 8 {
+        return (None, None);
+    }
+    let count = (get(params, 4) as usize).min(31);
+    if 8 + count * 48 > params.len() {
+        return (None, None);
+    }
+    let mut gpc = None;
+    let mut mclk = None;
+    for i in 0..count {
+        let base = 8 + i * 48;
+        let dom = get(params, base + 4);
+        let freq = get(params, base + 8);
+        if freq == 0 {
+            continue;
+        }
+        match dom {
+            0x0000_0001 => gpc = Some(freq),
+            0x0000_0010 => mclk = Some(freq),
+            _ => {}
+        }
+    }
+    (gpc, mclk)
+}
+
+/// Extracts `(gpu_util_pct, mem_util_pct)` from a successful
+/// `0x2080_a097` (`NV2080_CTRL_CMD_PERF_GET_UTILIZATION_V2`) reply.
+pub fn parse_perf_util_v2_pct(params: &[u8]) -> (Option<u32>, Option<u32>) {
+    if params.len() < 1168 || get(params, 0x48c) == 0 {
+        return (None, None);
+    }
+    let num_domains = (get(params, 0) as usize).min(32);
+    let mut gpu = None;
+    let mut mem = None;
+    for i in 0..num_domains {
+        let dom = get(params, 4 + 16 * i);
+        let pct = get(params, 8 + 16 * i).min(100);
+        match dom {
+            0x1 => gpu = Some(pct),
+            0x10 => mem = Some(pct),
+            _ => {}
+        }
+    }
+    (gpu, mem)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1390,5 +1508,81 @@ mod tests {
             u32::from_le_bytes([nested[12], nested[13], nested[14], nested[15]]),
             0x01
         );
+    }
+
+    #[test]
+    fn telemetry_parsers_extract_live_gsp_rm_fields() {
+        // 0x2080_0513 thermal execute v2
+        let mut therm = [0u8; 1432];
+        put(&mut therm, 0, 1);
+        put(&mut therm, 8, 0x2c);
+        put(&mut therm, 20, 1);
+        put(&mut therm, 24 + 8, 0x1500);
+        put(&mut therm, 24 + 12, 0);
+        assert_eq!(thermal_system_execute_v2(50, &mut therm), status::OK);
+        assert_eq!(parse_thermal_system_execute_v2_temp_c(&therm), Some(50));
+
+        // 0x101 (GET_INFO_TARGET_TYPE) and 0x301 (GET_INFO_PROVIDER_TYPE) must not be treated as temps.
+        for (op, arg, val) in [(0x101u32, 1u32, 2u32), (0x301u32, 1u32, 4u32)] {
+            let mut q = [0u8; 1432];
+            put(&mut q, 0, 1);
+            put(&mut q, 8, 0x2c);
+            put(&mut q, 20, 1);
+            put(&mut q, 24, 0);
+            put(&mut q, 24 + 4, 1);
+            put(&mut q, 24 + 8, op);
+            put(&mut q, 24 + 12, arg);
+            put(&mut q, 24 + 16, val);
+            assert_eq!(parse_thermal_system_execute_v2_temp_c(&q), None);
+        }
+
+        // 0x2080_8546 thermal slowdown (0x0d = 97 C) and shutdown (0x16 = 100 C)
+        let mut ev = [0u8; 24];
+        ev[0] = 0x0d;
+        put(&mut ev, 4, 97u32 << 8);
+        assert_eq!(parse_thermal_event_temp_c(&ev), Some((0x0d, 97)));
+        ev[0] = 0x16;
+        put(&mut ev, 4, 100u32 << 8);
+        assert_eq!(parse_thermal_event_temp_c(&ev), Some((0x16, 100)));
+
+        // 0x2080_a613 power monitor (10.05 W = 10050 mW)
+        let mut pwr = [0u8; 64];
+        put(&mut pwr, 0x008, 10_050);
+        assert_eq!(parse_pmgr_pwr_monitor_mw(&pwr), Some(10_050));
+
+        // 0x2080_a61f power policy limit (35.00 W = 35000 mW)
+        let mut lim = [0u8; 8];
+        put(&mut lim, 4, 35_000);
+        assert_eq!(parse_pmgr_pwr_limit_mw(&lim), Some(35_000));
+
+        // 0x2080_9004 clock info v2 (GPC 1057 MHz, MCLK 5500 MHz)
+        let mut clk = [0u8; 8 + 2 * 48];
+        put(&mut clk, 4, 2);
+        put(&mut clk, 8 + 4, 0x0000_0001);
+        put(&mut clk, 8 + 8, 1_057_000);
+        put(&mut clk, 8 + 48 + 4, 0x0000_0010);
+        put(&mut clk, 8 + 48 + 8, 5_500_000);
+        assert_eq!(
+            parse_clk_info_v2_khz(&clk),
+            (Some(1_057_000), Some(5_500_000))
+        );
+
+        // 0x2080_a097 utilization v2 (GPU 42%, MEM 17%)
+        let mut util = [0u8; 1168];
+        put(&mut util, 0, 2);
+        put(&mut util, 4, 0x1);
+        put(&mut util, 8, 42);
+        put(&mut util, 20, 0x10);
+        put(&mut util, 24, 17);
+        put(&mut util, 0x48c, 1);
+        assert_eq!(parse_perf_util_v2_pct(&util), (Some(42), Some(17)));
+
+        // Invalid / short buffers return None.
+        assert_eq!(parse_thermal_system_execute_v2_temp_c(&[0u8; 16]), None);
+        assert_eq!(parse_thermal_event_temp_c(&[0u8; 8]), None);
+        assert_eq!(parse_pmgr_pwr_monitor_mw(&[0u8; 8]), None);
+        assert_eq!(parse_pmgr_pwr_limit_mw(&[0u8; 4]), None);
+        assert_eq!(parse_clk_info_v2_khz(&[0u8; 4]), (None, None));
+        assert_eq!(parse_perf_util_v2_pct(&[0u8; 32]), (None, None));
     }
 }

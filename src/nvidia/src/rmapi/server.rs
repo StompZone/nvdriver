@@ -256,13 +256,21 @@ pub fn control_size_matches(cmd: u32, size: u32) -> bool {
 }
 
 /// Static synthetic descriptors for controls handled outside the 580 class export table
-/// (`0x3d0f` OS-Unix 620 control, `0x20801802` bus info v1).
+/// (`0x3d0f` OS-Unix 620 control, `0x20800802` BIOS info v1, `0x20801802` bus info v1).
 const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
     class: 0,
     id: 0x0000_3d0f,
     flags: 0x48,
     access_right: 0,
     param_size: 4,
+    handler: 0,
+};
+const SYNTH_CMD_2080_0802: ControlMethod = ControlMethod {
+    class: 0x4b01b3,
+    id: 0x2080_0802,
+    flags: 0x48,
+    access_right: 0,
+    param_size: 16,
     handler: 0,
 };
 const SYNTH_CMD_2080_1802: ControlMethod = ControlMethod {
@@ -287,6 +295,7 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
     }
     match cmd {
         0x0000_3d0f => Some(&SYNTH_CMD_3D0F),
+        0x2080_0802 => Some(&SYNTH_CMD_2080_0802),
         0x2080_1802 => Some(&SYNTH_CMD_2080_1802),
         _ => None,
     }
