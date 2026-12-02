@@ -160,6 +160,18 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 
 ---
 
+## Field Reports
+
+Independent installs on real hardware, with environment, measurements and the rough edges
+hit along the way. Reproduced verbatim from the reporting machine; host identifiers redacted.
+
+- **[V100-SXM2-32GB, Ubuntu 26.04, kernel 7.0.0-44](docs/FIELD-REPORT-v100-sxm2.md)** —
+  installed, boot-persistent, measured A/B against stock `580.178.04` on a 251B MoE at 256k
+  context: **decode at parity, prefill +108%** (131.6 → 268–276 tok/s). Stock left the GPU at
+  135 MHz SM and never ramped; `nvidia_rs` held 1290 MHz P0 / 1107 MHz HBM. Documents two
+  installer gaps (pinned stock modules, missing `/dev/char/195:*` udev links), the flaky
+  first start after boot, and the `power.draw` gap.
+
 ## Documentation & Deep Dives
 
 - **[docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md)** — Full 43-GPU architecture matrix, verified workload & digest parity table, and complete NVIDIA artificial-restrictions unlock reference.

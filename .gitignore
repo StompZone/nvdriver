@@ -34,3 +34,10 @@ __pycache__/
 /captures/*.jsonl
 /captures/*.stdout
 /captures/*.stderr
+
+# field-report scratch
+test-model.gguf
+testbin/
+prompt-4k.txt
+install.sh.orig
+tools/vm/run_vfio_guest.py.orig

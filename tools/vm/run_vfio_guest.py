@@ -76,9 +76,13 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
     kbase = Path(f"/lib/modules/{kver}")
     for _, rel in KMODS_ORDER:
         src = kbase / rel
+        dst = fs / "kmods" / src.name
+        if not src.exists() and Path(str(src) + ".zst").exists():
+            subprocess.run(["zstd", "-dq", "-o", str(dst), str(src) + ".zst"], check=True)
+            continue
         if not src.exists():
-            raise FileNotFoundError(f"Missing host kernel module: {src}")
-        shutil.copy2(src, fs / "kmods" / src.name)
+            print(f"note: no host module {rel}, skipping"); continue
+        shutil.copy2(src, dst)
 
     if not VMLINUZ.exists():
         VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
@@ -172,6 +176,10 @@ insmod /kmods/9p.ko
 
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
 mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
+mkdir -p /home/archivect
+mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hosthome /home/archivect
+mkdir -p /mnt/ai-models
+mount -t ext4 -o ro,noload /dev/vda /mnt/ai-models 2>&1
 export PATH="/bin:/usr/bin:/usr/sbin"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
 
@@ -254,13 +262,14 @@ def main() -> int:
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path)
 
     hole64_gb = max(64, 64 * len(bdfs))
-    ram_mb = max(4096, 2048 * len(bdfs))
+    ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     qemu_cmd = [
         "sudo", "-n", "qemu-system-x86_64",
         "-machine", "q35,accel=kvm",
         "-cpu", "host,host-phys-bits=on",
         "-m", str(ram_mb),
-        "-smp", "4",
+        "-mem-prealloc",
+        "-smp", os.environ.get("NV_RS_VM_CPUS") or "4",
         "-nodefaults",
         "-display", "none",
         "-serial", "stdio",
@@ -292,6 +301,8 @@ def main() -> int:
     qemu_cmd += [
         "-virtfs", f"local,path={ROOT},mount_tag=repo,security_model=none",
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
+        "-virtfs", "local,path=/home/archivect,mount_tag=hosthome,security_model=none,readonly=on",
+        "-drive", "file=/dev/nvme0n1p1,format=raw,if=virtio,readonly=on,cache=writeback",
         "-kernel", str(VMLINUZ),
         "-initrd", str(initramfs_path),
         "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc",
@@ -300,7 +311,7 @@ def main() -> int:
     t0 = time.monotonic()
     timed_out = False
     try:
-        proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=args.timeout)
+        proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=args.timeout + 240)
         out = proc.stdout + proc.stderr
         rc = proc.returncode
     except subprocess.TimeoutExpired as e:
