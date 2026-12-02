@@ -53,7 +53,6 @@ unsafe extern "C" {
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_ga10x_fill_acpi_sysinfo(pci: *mut c_void, sysinfo: *mut u8, len: u32);
     fn nv_rs_unlock_ada_tensor() -> bool;
-    fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_vram_limit_mb() -> u32;
 }
 
@@ -1919,24 +1918,23 @@ impl Ga10xGsp {
             self.note(b"pre-GSP tensor speed-select (status)\0", tag, 0, 0, 0);
         }
         // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3/Gen4 for CMP/legacy hosts, #168).
-        let req_gen = unsafe { nv_rs_force_pcie_gen() };
-        if let Some(target) = nv_rs_core::gpu::pcie_bif::PcieSpeed::from_raw(req_gen as u8) {
-            if target >= nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen2 {
-                let mut io = PciRegIo(self.pci);
-                let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
+        {
+            let mut io = PciRegIo(self.pci);
+            if let Some((before, target, after)) =
+                crate::adapter_start::apply_opt_in_pcie_gen_override(
+                    self.pci,
+                    &mut io,
                     nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen4,
+                    sleep_us,
+                )
+            {
+                self.note(
+                    b"PCIe link speed override (before, target, after)\0",
+                    before as u64,
+                    target as u64,
+                    after as u64,
+                    0,
                 );
-                if let Ok((before, after)) =
-                    bif.force_link_speed_with_retrain(&mut io, target, target, sleep_us)
-                {
-                    self.note(
-                        b"PCIe link speed override (before, target, after)\0",
-                        before as u64,
-                        target as u64,
-                        after as u64,
-                        0,
-                    );
-                }
             }
         }
         if self.is_fmc_boot() {

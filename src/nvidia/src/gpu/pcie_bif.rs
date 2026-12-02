@@ -52,6 +52,42 @@ impl PcieSpeed {
     }
 }
 
+/// Resolves the upstream root port / bridge maximum supported PCIe generation (`PCI_EXP_LNKCAP_SLS`),
+/// falling back to `fallback` when no upstream PCIe bridge is present (e.g. a virtualized root bus).
+#[inline]
+pub const fn resolve_upstream_max_speed(upstream_raw: u32, fallback: PcieSpeed) -> PcieSpeed {
+    if upstream_raw >= 1 && upstream_raw <= 5 {
+        match PcieSpeed::from_raw(upstream_raw as u8) {
+            Some(s) => s,
+            None => fallback,
+        }
+    } else {
+        fallback
+    }
+}
+
+/// Resolves the effective `force_pcie_gen` setting for `(domain, bus, dev, func)`:
+/// returns a matching entry from `force_pcie_gen_map` (including explicit `0` to disable on
+/// a specific GPU/riser), otherwise falls back to the global `force_pcie_gen` parameter (#168).
+#[inline]
+pub fn effective_pcie_gen_for_bdf(
+    global_gen: u32,
+    map_spec: &[u8],
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> u32 {
+    if !map_spec.is_empty() {
+        if let Some(val) =
+            crate::gpu::hbm_clock::parse_bdf_clock_override_bytes(map_spec, domain, bus, dev, func)
+        {
+            return val;
+        }
+    }
+    global_gen
+}
+
 /// PCIe Active State Power Management (ASPM) mode (`LINK_CONTROL[1:0]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -265,5 +301,38 @@ mod tests {
             Err(NvStatus(0x65))
         );
         assert_eq!(stuck.lcs2 & 0xf, 1);
+    }
+
+    #[test]
+    fn upstream_cap_clamps_target_and_per_bdf_map_overrides_global() {
+        // Upstream root port advertising Gen2 clamps a Gen4 request safely to Gen2 (#168).
+        let upstream = resolve_upstream_max_speed(2, PcieSpeed::Gen4);
+        assert_eq!(upstream, PcieSpeed::Gen2);
+        assert_eq!(
+            resolve_upstream_max_speed(0, PcieSpeed::Gen3),
+            PcieSpeed::Gen3
+        );
+        assert_eq!(
+            resolve_upstream_max_speed(99, PcieSpeed::Gen3),
+            PcieSpeed::Gen3
+        );
+
+        let mut regs = MockBifRegs {
+            lcs: (4 << 20) | (1 << 16), // Gen1 x4 mining card
+            lcs2: 1,
+        };
+        let bif = PcieBifState::new(PcieSpeed::Gen4);
+        let (before, _) = bif
+            .force_link_speed_with_retrain(&mut regs, PcieSpeed::Gen4, upstream, |_| {})
+            .unwrap();
+        assert_eq!(before, PcieSpeed::Gen1);
+        assert_eq!(regs.lcs2 & 0xf, 2);
+
+        // Per-BDF force_pcie_gen_map overrides global setting, including explicit '=0' opt-out.
+        let map = b"0000:01:00.0=2, 02:00.0=0, 0001:81:00.0=3";
+        assert_eq!(effective_pcie_gen_for_bdf(3, map, 0, 0x01, 0, 0), 2);
+        assert_eq!(effective_pcie_gen_for_bdf(3, map, 0, 0x02, 0, 0), 0);
+        assert_eq!(effective_pcie_gen_for_bdf(0, map, 1, 0x81, 0, 0), 3);
+        assert_eq!(effective_pcie_gen_for_bdf(2, map, 0, 0x03, 0, 0), 2);
     }
 }
