@@ -3439,6 +3439,97 @@ pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// Architecture-aware `0x20802a0a` `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (`_nv057479rm` -> `_nv018962rm`
+/// + `_nv039741rm`, 136 bytes).
+///
+/// - Volta (`GV100`, `0x140`): preserves exact `ce_all_caps` GV100 behavior.
+/// - Pascal (`GP100` / `GP102..GP108`, `0x130`): derives `presentMask` from the live unstubbed LCEs
+///   in `CeMapping` (`_nv019120rm` + `_nv057479rm`), falling back to `0x0f` if all PCEs read
+///   unassigned (`0xf`), and encodes GRCE (`0x01e3` shared / `0x01e1` dedicated) and async CE
+///   (`0x03e4` / `0x03e8` / `0x03e0`) capability words per `_nv018962rm` + `_nv039741rm`.
+/// - Maxwell (`GM10x`/`GM20x`, `0x110`/`0x120`): exposes the fixed CE0..CE2 topology (`0x07`:
+///   GRCE0 `0x01e1`, async CE1 `0x03e4`, async CE2 `0x03e8`).
+pub fn ce_all_caps_for_arch(
+    arch: [u32; 3],
+    mapping: &CeMapping,
+    active_nvlink_mask: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    if arch[0] == 0x140 {
+        return ce_all_caps(active_nvlink_mask, params);
+    }
+    clear(params);
+    let lce_bits = (1u32 << kernel_ce::LCE_COUNT) - 1;
+    let unstubbed = (!mapping.stubbed()) & lce_bits;
+    let present_mask: u32 = match arch[0] {
+        0x110 | 0x120 => {
+            let m = unstubbed & 0x07;
+            if m != 0 {
+                m
+            } else {
+                0x07
+            }
+        }
+        0x130 => {
+            if unstubbed != 0 {
+                unstubbed
+            } else {
+                0x0f
+            }
+        }
+        _ => {
+            if unstubbed != 0 {
+                unstubbed
+            } else {
+                0x0f
+            }
+        }
+    };
+    let grce_limit = match arch[0] {
+        0x110 | 0x120 => 1usize,
+        _ => kernel_ce::GRCE_COUNT,
+    };
+    let mut async_idx = 0usize;
+    let mut lce = 0usize;
+    while lce < kernel_ce::LCE_COUNT {
+        if (present_mask >> lce) & 1 != 0 {
+            let cap: u16 = if lce < grce_limit {
+                let shared = arch[0] == 0x130
+                    && lce < mapping.grce.len()
+                    && (mapping.grce[lce] & kernel_ce::GRCE_SHARED) != 0;
+                if shared {
+                    0x01e3
+                } else {
+                    0x01e1
+                }
+            } else {
+                let c = match async_idx {
+                    0 => 0x03e4,
+                    1 => 0x03e8,
+                    _ => {
+                        if active_nvlink_mask != 0 {
+                            0x03f0
+                        } else {
+                            0x03e0
+                        }
+                    }
+                };
+                async_idx += 1;
+                c
+            };
+            if 2 * lce + 1 < params.len() {
+                params[2 * lce] = (cap & 0xff) as u8;
+                params[2 * lce + 1] = (cap >> 8) as u8;
+            }
+        }
+        lce += 1;
+    }
+    if params.len() >= 0x84 {
+        put(params, 0x80, present_mask);
+    }
+    status::OK
+}
+
 /// 0x20808159 (332 bytes, closed-only): a count of 1..=41 followed by (index, value)
 /// pairs; each value becomes the byte GPU+0x6d66+index. A count outside the range, or any
 /// index of 41 or more, is INVALID_ARGUMENT and nothing reaches the caller.
@@ -5945,7 +6036,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_CE_ALL_CAPS => match gpu.ce {
-                CeState::Loaded(_) => ce_all_caps(gpu.active_nvlink_mask, params),
+                CeState::Loaded(mapping) => {
+                    ce_all_caps_for_arch(gpu.arch(), &mapping, gpu.active_nvlink_mask, params)
+                }
                 _ => status::NOT_SUPPORTED,
             },
             // 0x20800406 `_nv058659rm` [A]: NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO

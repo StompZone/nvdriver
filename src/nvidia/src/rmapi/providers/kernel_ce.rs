@@ -39,19 +39,47 @@ use nv_rs_abi::NvStatus;
 
 /// Physical copy engines of a GV100 (OBJCE HAL +0x338 `_nv018952rm`).
 pub const PCE_COUNT: usize = 9;
-/// Graphics copy engines (OBJCE HAL +0x330).
+/// Graphics copy engines (OBJCE HAL +0x330 `_nv018912rm`).
 pub const GRCE_COUNT: usize = 2;
 /// Logical copy engines the GPU object constructs (GPU+0xdf4).
 pub const LCE_COUNT: usize = 9;
+/// `NV_CE_PCE2LCE_CONFIG_PCE_ASSIGNED_LCE_NONE` (no LCE assigned to this PCE).
+pub const PCE_ASSIGNED_LCE_NONE: u32 = 0xf;
 /// BAR0 offsets, in the order the kernel adapter reads them: PCE2LCE_CONFIG(0..9), then
 /// GRCE_CONFIG(0..2).
 pub const REGISTERS: [u32; PCE_COUNT + GRCE_COUNT] = [
     0x10_4040, 0x10_4044, 0x10_4048, 0x10_404c, 0x10_4050, 0x10_4054, 0x10_4058, 0x10_405c,
     0x10_4060, 0x10_4034, 0x10_4038,
 ];
-const GRCE_SHARED: u32 = 1 << 30;
+pub const GRCE_SHARED: u32 = 1 << 30;
 /// Size of 0x20800170 `NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS`: a count and 84 types.
 pub const ENGINES_BYTES: usize = 340;
+
+/// Number of `NV_CE_PCE2LCE_CONFIG(i)` registers (`0x104040 + 4*i`) for a pre-GSP chip,
+/// matching OBJCE HAL `+0x338` (`ceGetPce2lceConfigSize`) in `_nv005954rm` (580.178.04):
+/// - Maxwell (`0x110`/`0x120`): `0` (`0xb36cc0` — fixed CE0..CE2, no PCE2LCE crossbar)
+/// - Pascal `GP100` (`0x130`, `impl == 0`): `6` (`_nv018946rm`)
+/// - Pascal `GP102..GP108` (`0x130`, `impl != 0`): `4` (`_nv018953rm`)
+/// - Volta `GV100` (`0x140`): `9` (`_nv018952rm`)
+pub const fn pce_count_for_arch(arch: [u32; 3]) -> usize {
+    match (arch[0], arch[1]) {
+        (0x110 | 0x120, _) => 0,
+        (0x130, 0) => 6,
+        (0x130, _) => 4,
+        _ => PCE_COUNT,
+    }
+}
+
+/// Number of `NV_CE_GRCE_CONFIG(i)` registers (`0x104034 + 4*i`) for a pre-GSP chip,
+/// matching OBJCE HAL `+0x330` (`ceGetGrceConfigSize`) in `_nv005954rm` (580.178.04):
+/// - Maxwell (`0x110`/`0x120`): `0` (`0xb36cb0`)
+/// - Pascal & Volta (`0x130`/`0x140`): `2` (`_nv018912rm`)
+pub const fn grce_count_for_arch(arch: [u32; 3]) -> usize {
+    match arch[0] {
+        0x110 | 0x120 => 0,
+        _ => GRCE_COUNT,
+    }
+}
 
 /// The PCE-LCE words of the first copy-engine shim as read from the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,18 +89,61 @@ pub struct CeMapping {
 }
 
 impl CeMapping {
-    /// From the values of [`REGISTERS`]. A word with the pattern the bus returns for a
+    /// From the GV100 values of [`REGISTERS`]. A word with the pattern the bus returns for a
     /// register that did not answer (0xbadxxxxx) makes the mapping unknown.
     pub fn from_registers(values: &[u32; PCE_COUNT + GRCE_COUNT]) -> Option<Self> {
-        if values.iter().any(|value| value >> 20 == 0xbad) {
-            return None;
+        Self::from_registers_for_arch([0x140, 0, 0], values)
+    }
+
+    /// Architecture-aware decode of [`REGISTERS`] matching `_nv019120rm` + `_nv005954rm`:
+    /// only checks the `pce_count_for_arch` / `grce_count_for_arch` registers that exist on the
+    /// target chip, filling unused `pce2lce` slots with `PCE_ASSIGNED_LCE_NONE` (`0xf`).
+    ///
+    /// On Maxwell (`GM10x`/`GM20x`), there is no `0x104040` PCE2LCE crossbar (`pce_count == 0`,
+    /// `grce_count == 0`), so the fixed CE0..CE2 topology is returned directly without failing on
+    /// `0xbadfxxxx` reads of unimplemented Pascal/Volta registers.
+    pub fn from_registers_for_arch(
+        arch: [u32; 3],
+        values: &[u32; PCE_COUNT + GRCE_COUNT],
+    ) -> Option<Self> {
+        let pce_count = pce_count_for_arch(arch);
+        let grce_count = grce_count_for_arch(arch);
+        if pce_count == 0 && grce_count == 0 {
+            let mut pce2lce = [PCE_ASSIGNED_LCE_NONE; PCE_COUNT];
+            pce2lce[0] = 0;
+            pce2lce[1] = 1;
+            pce2lce[2] = 2;
+            return Some(Self {
+                pce2lce,
+                grce: [0; GRCE_COUNT],
+            });
         }
         let mut mapping = Self {
-            pce2lce: [0; PCE_COUNT],
+            pce2lce: [PCE_ASSIGNED_LCE_NONE; PCE_COUNT],
             grce: [0; GRCE_COUNT],
         };
-        mapping.pce2lce.copy_from_slice(&values[..PCE_COUNT]);
-        mapping.grce.copy_from_slice(&values[PCE_COUNT..]);
+        let mut i = 0;
+        while i < PCE_COUNT {
+            if i < pce_count {
+                let v = values[i];
+                if v >> 20 == 0xbad {
+                    return None;
+                }
+                mapping.pce2lce[i] = v;
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < GRCE_COUNT {
+            if j < grce_count {
+                let v = values[PCE_COUNT + j];
+                if v >> 20 == 0xbad {
+                    return None;
+                }
+                mapping.grce[j] = v;
+            }
+            j += 1;
+        }
         Some(mapping)
     }
     /// `_nv019120rm`: bit i set when LCE i is stubbed.
@@ -211,5 +282,59 @@ mod tests {
         assert!(CeMapping::from_registers(&values).is_some());
         values[3] = 0xbad0_0200;
         assert!(CeMapping::from_registers(&values).is_none());
+    }
+
+    #[test]
+    fn pascal_gp102_ignores_unmapped_pce4_to_pce8_registers() {
+        // GP102 (Tesla P40 / GTX 1080 Ti) has 4 PCEs (_nv018953rm) and 2 GRCEs (_nv018912rm).
+        // BAR0 0x104050..0x104060 (indices 4..9) return 0xbadfxxxx on real silicon (#177).
+        let arch = [0x130, 2, 0xa1];
+        assert_eq!(pce_count_for_arch(arch), 4);
+        assert_eq!(grce_count_for_arch(arch), 2);
+        let mut values = [0xbadf_5040u32; PCE_COUNT + GRCE_COUNT];
+        values[0] = 2;
+        values[1] = 3;
+        values[2] = 2;
+        values[3] = 3;
+        values[PCE_COUNT] = GRCE_SHARED | 2;
+        values[PCE_COUNT + 1] = GRCE_SHARED | 3;
+        let mapping = CeMapping::from_registers_for_arch(arch, &values)
+            .expect("GP102 must ignore unimplemented PCE4..8 registers");
+        assert_eq!(mapping.pce2lce[4..], [PCE_ASSIGNED_LCE_NONE; 5]);
+        // LCE 0, 1 (shared GRCE) and 2, 3 (PCE-backed) are live; LCE 4..8 are stubbed.
+        assert_eq!(mapping.stubbed(), 0x1f0);
+
+        // A 0xbad read within the real 4-PCE range still fails closed.
+        values[3] = 0xbadf_5040;
+        assert!(CeMapping::from_registers_for_arch(arch, &values).is_none());
+    }
+
+    #[test]
+    fn pascal_gp100_ignores_unmapped_pce6_to_pce8_registers() {
+        // GP100 (Tesla P100) has 6 PCEs (_nv018946rm) and 2 GRCEs (_nv018912rm).
+        let arch = [0x130, 0, 0xa1];
+        assert_eq!(pce_count_for_arch(arch), 6);
+        let mut values = [0xbadf_5040u32; PCE_COUNT + GRCE_COUNT];
+        values[..6].copy_from_slice(&[2, 3, 4, 4, 5, 5]);
+        values[PCE_COUNT] = GRCE_SHARED | 2;
+        values[PCE_COUNT + 1] = GRCE_SHARED | 3;
+        let mapping = CeMapping::from_registers_for_arch(arch, &values)
+            .expect("GP100 must ignore unimplemented PCE6..8 registers");
+        assert_eq!(mapping.pce2lce[6..], [PCE_ASSIGNED_LCE_NONE; 3]);
+        // LCE 0..5 are live; LCE 6..8 are stubbed.
+        assert_eq!(mapping.stubbed(), 0x1c0);
+    }
+
+    #[test]
+    fn maxwell_uses_fixed_ce_topology_without_pce2lce_registers() {
+        // Maxwell (GM10x/GM20x) has no 0x104040 PCE2LCE crossbar (0xb36cc0/0xb36cb0 -> 0).
+        let arch = [0x120, 6, 0xa1];
+        assert_eq!(pce_count_for_arch(arch), 0);
+        assert_eq!(grce_count_for_arch(arch), 0);
+        let values = [0xbadf_5040u32; PCE_COUNT + GRCE_COUNT];
+        let mapping = CeMapping::from_registers_for_arch(arch, &values)
+            .expect("Maxwell must succeed even when PCE2LCE/GRCE registers read 0xbad");
+        // LCE 0, 1, 2 are live; LCE 3..8 are stubbed.
+        assert_eq!(mapping.stubbed(), 0x1f8);
     }
 }

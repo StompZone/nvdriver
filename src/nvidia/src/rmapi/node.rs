@@ -2009,7 +2009,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         });
         let mut words = [0u32; kernel_ce::REGISTERS.len()];
         words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
-        facts.ce = match CeMapping::from_registers(&words) {
+        facts.ce = match CeMapping::from_registers_for_arch(facts.arch(), &words) {
             Some(mapping) => CeState::Loaded(mapping),
             None => CeState::Unknown,
         };

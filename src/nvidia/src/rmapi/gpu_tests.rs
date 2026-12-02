@@ -1434,6 +1434,130 @@ fn ce_all_caps_tracks_nvlink_active_mask() {
 }
 
 #[test]
+fn ce_all_caps_succeeds_for_pascal_gp102_gp100_and_maxwell_end_to_end() {
+    use crate::rmapi::node::ATTACH_REGISTERS;
+
+    let run_case = |boot0: u32, attach_vals: [u32; ATTACH_REGISTERS.len()]| -> (u32, [u8; 136]) {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.facts.as_mut().unwrap().boot0 = boot0;
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        node.gpu_attach_registers(0, &attach_vals).unwrap();
+
+        let call = |cmd: u32| Call {
+            escape: cmd,
+            control_node: true,
+            caller: caller(1, true, 1),
+        };
+        let alloc = |node: &mut Node,
+                     client: u32,
+                     parent: u32,
+                     object: u32,
+                     class: u32,
+                     params: &mut [u8]|
+         -> (u32, u32) {
+            let mut top = [0u8; 0x30];
+            top[0..4].copy_from_slice(&client.to_le_bytes());
+            top[4..8].copy_from_slice(&parent.to_le_bytes());
+            top[8..12].copy_from_slice(&object.to_le_bytes());
+            top[12..16].copy_from_slice(&class.to_le_bytes());
+            top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            let mut writes = UserWrites::default();
+            assert_eq!(
+                node.execute(&call(escape::RM_ALLOC), &mut top, params, &mut writes),
+                0
+            );
+            (word(&top, 40), word(&top, 8))
+        };
+
+        let (st, client) = alloc(&mut node, 0, 0, 0, 0x41, &mut [0u8; 4]);
+        assert_eq!(st, 0);
+        assert_eq!(
+            alloc(
+                &mut node,
+                client,
+                client,
+                0xd0,
+                CLASS_DEVICE,
+                &mut [0u8; 56]
+            )
+            .0,
+            0
+        );
+        assert_eq!(
+            alloc(
+                &mut node,
+                client,
+                0xd0,
+                0x50,
+                CLASS_SUBDEVICE,
+                &mut [0u8; 4]
+            )
+            .0,
+            0
+        );
+
+        let mut top = [0u8; 0x20];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&0x50u32.to_le_bytes());
+        top[8..12].copy_from_slice(&CMD_CE_ALL_CAPS.to_le_bytes());
+        top[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&136u32.to_le_bytes());
+        let mut p = std::vec![0xa5u8; 136];
+        let (rc, reply) = escape_call(&mut node, &call(escape::RM_CONTROL), &top, &mut p);
+        assert_eq!(rc, 0);
+        let mut out = [0u8; 136];
+        out.copy_from_slice(&p[..136]);
+        (word(&reply, 28), out)
+    };
+
+    // Tesla P40 (GP102GL, boot0 = 0x132000a1): 4 PCEs + 2 GRCEs; PCE4..8 read 0xbadfxxxx (#177).
+    let mut gp102_vals = [0u32; ATTACH_REGISTERS.len()];
+    gp102_vals[0] = 0xa;
+    gp102_vals[1] = 1;
+    for v in &mut gp102_vals[2..13] {
+        *v = 0xbadf_5040;
+    }
+    gp102_vals[2] = 2;
+    gp102_vals[3] = 3;
+    gp102_vals[4] = 2;
+    gp102_vals[5] = 3;
+    gp102_vals[11] = kernel_ce::GRCE_SHARED | 2;
+    gp102_vals[12] = kernel_ce::GRCE_SHARED | 3;
+    let (st, params) = run_case(0x1320_00a1, gp102_vals);
+    assert_eq!(
+        st,
+        status::OK.0,
+        "GP102 CE_GET_ALL_CAPS must succeed (#177)"
+    );
+    assert_eq!(
+        u64::from_le_bytes(params[0x80..0x88].try_into().unwrap()),
+        0x0f
+    );
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x01e3);
+    assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x01e3);
+    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e4);
+    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x03e8);
+    assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x0000);
+
+    // Maxwell GM206 (boot0 = 0x126000a1): all PCE2LCE/GRCE registers read 0xbadfxxxx.
+    let mut gm206_vals = [0u32; ATTACH_REGISTERS.len()];
+    for v in &mut gm206_vals[2..13] {
+        *v = 0xbadf_5040;
+    }
+    let (mx_st, mx_params) = run_case(0x1260_00a1, gm206_vals);
+    assert_eq!(mx_st, status::OK.0);
+    assert_eq!(
+        u64::from_le_bytes(mx_params[0x80..0x88].try_into().unwrap()),
+        0x07
+    );
+    assert_eq!(u16::from_le_bytes([mx_params[0], mx_params[1]]), 0x01e1);
+    assert_eq!(u16::from_le_bytes([mx_params[2], mx_params[3]]), 0x03e4);
+    assert_eq!(u16::from_le_bytes([mx_params[4], mx_params[5]]), 0x03e8);
+}
+
+#[test]
 fn nvml_client_escapes_and_rm_controls() {
     use crate::rmapi::client;
     use crate::rmapi::system;
