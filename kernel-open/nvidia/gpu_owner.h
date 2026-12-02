@@ -45,4 +45,7 @@ void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4);
 void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc);
 int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6);
 u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci);
+u32 nv_rs_gddr5x_timing_profile(void);
+size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);
+void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1);
 #endif
