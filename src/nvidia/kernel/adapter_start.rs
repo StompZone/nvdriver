@@ -34,6 +34,23 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
     fn nv_rs_force_pcie_gen() -> u32;
+    fn nv_rs_p100_hbm_ndiv() -> u32;
+    fn nv_rs_p100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_hbm_clock_arch_log(
+        arch_id: u32,
+        from_khz: u32,
+        to_khz: u32,
+        from_ndiv: u32,
+        to_ndiv: u32,
+        lock_us: u32,
+    );
+    fn nv_rs_pci_bdf(
+        pci: *mut core::ffi::c_void,
+        domain: *mut u16,
+        bus: *mut u8,
+        dev: *mut u8,
+        func: *mut u8,
+    ) -> bool;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_pci_bar2_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
@@ -1878,6 +1895,12 @@ fn boot_maxwell_pascal_pre_gsp(
             });
         }
     }
+    // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
+    let gp100_hbm_baseline = if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+        apply_opt_in_gp100_hbm(pci, &mut guard)
+    } else {
+        None
+    };
     let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
     let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
 
@@ -1972,6 +1995,14 @@ fn boot_maxwell_pascal_pre_gsp(
             }
             if profile.id.is_pascal() {
                 if let Ok(mut g) = lease.lock_register_io() {
+                    if let Some(base) = gp100_hbm_baseline {
+                        let _ = nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
+                            &mut g,
+                            &nv_rs_core::gpu::hbm_clock::PROFILE_GP100,
+                            base,
+                            |us| nv_rs_os_busy_us(us),
+                        );
+                    }
                     if let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
                         mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
                         false,
@@ -1985,10 +2016,73 @@ fn boot_maxwell_pascal_pre_gsp(
         return Ok(());
     }
 
+    if let Some(base) = gp100_hbm_baseline {
+        if let Ok(mut g) = unsafe { lease.lock_register_io() } {
+            let _ = nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
+                &mut g,
+                &nv_rs_core::gpu::hbm_clock::PROFILE_GP100,
+                base,
+                |us| unsafe { nv_rs_os_busy_us(us) },
+            );
+        }
+    }
+
     if runtime {
         Ok(())
     } else {
         Err(-95)
+    }
+}
+
+/// Applies opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (#1, #170).
+/// Kept `#[inline(never)]` so the 256-byte BDF map buffer stays out of the caller's frame.
+#[inline(never)]
+fn apply_opt_in_gp100_hbm(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Option<nv_rs_core::gpu::hbm_clock::HbmCoeff> {
+    use nv_rs_core::gpu::hbm_clock::{
+        HbmArch, HbmUnlockStatus, PROFILE_GP100, effective_hbm_ndiv_for_bdf,
+        set_hbm_ndiv_for_profile,
+    };
+    let global_ndiv = unsafe { nv_rs_p100_hbm_ndiv() };
+    let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+    let map_len =
+        unsafe { nv_rs_p100_hbm_ndiv_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
+    let mut dom = 0u16;
+    let mut bus = 0u8;
+    let mut dev = 0u8;
+    let mut func = 0u8;
+    let target = if map_len > 0
+        && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) }
+    {
+        let slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
+        effective_hbm_ndiv_for_bdf(global_ndiv, slice, dom, bus, dev, func)
+    } else if global_ndiv > u32::from(u8::MAX) {
+        u8::MAX
+    } else {
+        global_ndiv as u8
+    };
+    if target == 0 {
+        return None;
+    }
+    match set_hbm_ndiv_for_profile(guard, &PROFILE_GP100, target, |us| unsafe {
+        nv_rs_os_busy_us(us);
+    }) {
+        HbmUnlockStatus::Unlocked { from, to, lock_us } => {
+            unsafe {
+                nv_rs_hbm_clock_arch_log(
+                    HbmArch::Gp100.log_id(),
+                    from.khz(),
+                    to.khz(),
+                    u32::from(from.ndiv()),
+                    u32::from(to.ndiv()),
+                    lock_us,
+                );
+            }
+            Some(from)
+        }
+        _ => None,
     }
 }
 

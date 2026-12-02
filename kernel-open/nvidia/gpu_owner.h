@@ -45,4 +45,9 @@ void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4);
 void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc);
 int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6);
 u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci);
+u32 nv_rs_p100_hbm_ndiv(void);
+size_t nv_rs_p100_hbm_ndiv_map_copy(u8 *out, size_t cap);
+u32 nv_rs_ga100_hbm_ndiv(void);
+size_t nv_rs_ga100_hbm_ndiv_map_copy(u8 *out, size_t cap);
+void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
 #endif

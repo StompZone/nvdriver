@@ -97,6 +97,51 @@ void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us);
 }
+static unsigned int p100_hbm_ndiv = 0;
+module_param(p100_hbm_ndiv, uint, 0644);
+MODULE_PARM_DESC(p100_hbm_ndiv, "Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 PLL NDIV target (default 0=stock 715.5MHz; range 45..66 at 13.5MHz/step; restored on teardown, #1 #170)");
+u32 nv_rs_p100_hbm_ndiv(void) { return READ_ONCE(p100_hbm_ndiv); }
+static char p100_hbm_ndiv_map[256] = "";
+module_param_string(p100_hbm_ndiv_map, p100_hbm_ndiv_map, sizeof(p100_hbm_ndiv_map), 0644);
+MODULE_PARM_DESC(p100_hbm_ndiv_map, "Optional per-PCI-BDF GP100 HBM2 NDIV overrides, e.g. '0000:01:00.0=58,02:00.0=0' (runtime-writable via sysfs, #1 #170)");
+size_t nv_rs_p100_hbm_ndiv_map_copy(u8 *out, size_t cap)
+{
+    size_t n;
+    if (!out || !cap)
+        return 0;
+    n = strnlen(p100_hbm_ndiv_map, sizeof(p100_hbm_ndiv_map));
+    if (n > cap)
+        n = cap;
+    memcpy(out, p100_hbm_ndiv_map, n);
+    return n;
+}
+static unsigned int ga100_hbm_ndiv = 0;
+module_param(ga100_hbm_ndiv, uint, 0644);
+MODULE_PARM_DESC(ga100_hbm_ndiv, "Opt-in GA100 (A100 / CMP 170HX) HBM2e PLL NDIV target (default 0=stock 1728MHz; requires unlocked PLM WRITE_L0; range 30..80 at 27MHz/step; restored on teardown, #170)");
+u32 nv_rs_ga100_hbm_ndiv(void) { return READ_ONCE(ga100_hbm_ndiv); }
+static char ga100_hbm_ndiv_map[256] = "";
+module_param_string(ga100_hbm_ndiv_map, ga100_hbm_ndiv_map, sizeof(ga100_hbm_ndiv_map), 0644);
+MODULE_PARM_DESC(ga100_hbm_ndiv_map, "Optional per-PCI-BDF GA100 HBM2e NDIV overrides, e.g. '0000:01:00.0=70,02:00.0=0' (runtime-writable via sysfs, #170)");
+size_t nv_rs_ga100_hbm_ndiv_map_copy(u8 *out, size_t cap)
+{
+    size_t n;
+    if (!out || !cap)
+        return 0;
+    n = strnlen(ga100_hbm_ndiv_map, sizeof(ga100_hbm_ndiv_map));
+    if (n > cap)
+        n = cap;
+    memcpy(out, ga100_hbm_ndiv_map, n);
+    return n;
+}
+void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us)
+{
+    const char *name = (arch_id == 1) ? "GP100 HBM2" : (arch_id == 3) ? "GA100 HBM2e" : "GV100 HBM2";
+    pr_info("nvidia_rs: %s clock tuned: %u.%u MHz -> %u.%u MHz (NDIV %u -> %u, locked in %u us)\n",
+            name,
+            from_khz / 1000, (from_khz % 1000) / 100,
+            to_khz / 1000, (to_khz % 1000) / 100,
+            from_ndiv, to_ndiv, lock_us);
+}
 static unsigned int v100_p0_gpc_ndiv = 190;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
 MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 190=1425MHz w/ PMU VOLT V/F scaling, auto-caps to 172=1290MHz if VOLT HS scaling unavailable; 204=1530MHz; 0=boot 555MHz)");

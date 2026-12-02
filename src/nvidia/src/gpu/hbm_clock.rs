@@ -819,6 +819,503 @@ pub fn parse_bdf_clock_override(
     parse_bdf_clock_override_bytes(spec.as_bytes(), domain, bus, dev, func)
 }
 
+// ============================================================================
+// Multi-generation HBM2 / HBM2e support: GP100 (P100/CMP 100-100),
+// GV100 (V100/CMP 100-210), and GA100 (A100/CMP 170HX) — Issues #1 & #170.
+// ============================================================================
+
+/// GP100 HBMPLL unicast CFG base (`0x901248`, stride `0x4000`, 580.178.04 `_nv020152rm`).
+pub const GP100_HBMPLL_CFG_BASE: u32 = 0x0090_1248;
+/// GP100 HBMPLL unicast COEFF base (`0x901250`, stride `0x4000`, 580.178.04 `_nv020152rm`).
+pub const GP100_HBMPLL_COEFF_BASE: u32 = 0x0090_1250;
+/// GP100 HBMPLL broadcast COEFF write register (`0x9A1250`, 580.178.04 `_nv020152rm`).
+pub const GP100_HBMPLL_COEFF_BC: u32 = 0x009a_1250;
+/// GP100 active HBMPLL FBPA sites (4 stacks: sites 2, 6, 10, 14).
+pub const GP100_HBMPLL_SITES: [u8; 4] = [2, 6, 10, 14];
+/// GP100 stock HBM2 NDIV (`53` -> 715.5 MHz at `MDIV=2, PLDIV=1`).
+pub const GP100_STOCK_NDIV: u8 = 53;
+/// GP100 conservative safety bounds (`45` = 607.5 MHz .. `66` = 891.0 MHz).
+pub const GP100_MIN_NDIV: u8 = 45;
+pub const GP100_MAX_SAFE_NDIV: u8 = 66;
+pub const GP100_BACKOFF_LADDER: [u8; 5] = [66, 62, 58, 55, GP100_STOCK_NDIV];
+
+/// GV100 active HBMPLL FBPA sites (`0..16`).
+pub const GV100_HBMPLL_SITES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// GA100 FBPA0 HBMPLL priv-level mask (`0x903C7C`); bit 4 (`0x10`) = host level-0 write enable.
+pub const GA100_HBMPLL_PLM: u32 = 0x0090_3c7c;
+/// `WRITE_PROTECTION_LEVEL0_ENABLE` bit in `GA100_HBMPLL_PLM`.
+pub const GA100_PLM_WRITE_L0: u32 = 1 << 4;
+/// GA100 active HBMPLL FBPA sites (`0..12`, 6 HBM2e stacks x 2 FBPAs).
+pub const GA100_HBMPLL_SITES: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+/// GA100 stock HBM2e NDIV (`64` -> 1728.0 MHz at `MDIV=1, PLDIV=1`).
+pub const GA100_STOCK_NDIV: u8 = 64;
+/// GA100 conservative safety bounds (`30` = 810 MHz .. `80` = 2160 MHz; serving ref `70` = 1890 MHz).
+pub const GA100_MIN_NDIV: u8 = 30;
+pub const GA100_MAX_SAFE_NDIV: u8 = 80;
+pub const GA100_BACKOFF_LADDER: [u8; 6] = [80, 76, 72, 70, 67, GA100_STOCK_NDIV];
+
+/// GA100 full-sequence HBM2e clock/refresh auxiliary registers (`170tune` / `cmpunlocker`).
+pub const GA100_PRI_FENCE: u32 = 0x0012_11fc;
+pub const GA100_FBIO_BCAST: u32 = 0x009a_0590;
+pub const GA100_HBM_SREF: u32 = 0x009a_031c;
+pub const GA100_DDLL_CAL: u32 = 0x009a_11dc;
+pub const GA100_DDLL_ST0: u32 = 0x009a_0674;
+pub const GA100_DDLL_ST1: u32 = 0x009a_0678;
+
+/// Supported HBM2 / HBM2e GPU generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HbmArch {
+    Gp100,
+    Gv100,
+    Ga100,
+}
+
+impl HbmArch {
+    #[inline]
+    pub const fn log_id(self) -> u32 {
+        match self {
+            Self::Gp100 => 1,
+            Self::Gv100 => 2,
+            Self::Ga100 => 3,
+        }
+    }
+}
+
+/// Result of checking an optional HBMPLL priv-level mask before writing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HbmPlmStatus {
+    /// No PLM gate or level-0 host writes are enabled.
+    Writable,
+    /// Host level-0 write protection is closed (e.g. stock GA100 `0xFFFF_FFCF`).
+    Closed { raw_plm: u32 },
+    /// Register read returned a bus/PRI error.
+    BusError,
+}
+
+/// Architecture-parameterized HBM2 / HBM2e PLL profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HbmArchProfile {
+    pub arch: HbmArch,
+    /// Expected `BootId::boot0_arch` (`0x130` GP100, `0x140` GV100, `0x170` GA100).
+    pub boot0_arch: u32,
+    /// Expected `BootId::boot0_impl` (`0x0` for GP100, GV100, GA100).
+    pub boot0_impl: u32,
+    pub fbpa_cfg_base: u32,
+    pub fbpa_coeff_base: u32,
+    pub fbpa_stride: u32,
+    pub coeff_write_reg: u32,
+    pub plm_reg: Option<u32>,
+    pub plm_write_l0_mask: u32,
+    pub sites: &'static [u8],
+    pub expected_mdiv: u8,
+    pub expected_pldiv: u8,
+    pub min_ndiv: u8,
+    pub stock_ndiv: u8,
+    pub max_safe_ndiv: u8,
+    pub backoff_ladder: &'static [u8],
+}
+
+impl HbmArchProfile {
+    #[inline]
+    pub const fn site_cfg(&self, site: u8) -> u32 {
+        self.fbpa_cfg_base + (site as u32) * self.fbpa_stride
+    }
+
+    #[inline]
+    pub const fn site_coeff(&self, site: u8) -> u32 {
+        self.fbpa_coeff_base + (site as u32) * self.fbpa_stride
+    }
+
+    #[inline]
+    pub const fn matches_boot0(&self, boot0: u32) -> bool {
+        if is_bus_error(boot0) || boot0 == 0 {
+            return false;
+        }
+        let id = crate::gpu::chip_arch::BootId::decode(boot0, 0);
+        id.boot0_arch == self.boot0_arch && id.boot0_impl == self.boot0_impl
+    }
+
+    /// Returns the next lower stability rung strictly below `current_ndiv`.
+    pub const fn next_lower_ndiv(&self, current_ndiv: u8) -> Option<u8> {
+        let mut i = 0usize;
+        while i < self.backoff_ladder.len() {
+            let rung = self.backoff_ladder[i];
+            if rung < current_ndiv {
+                return Some(rung);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+/// GP100 (`Tesla P100` / `CMP 100-100`) HBM2 profile (`_nv020152rm`).
+pub const PROFILE_GP100: HbmArchProfile = HbmArchProfile {
+    arch: HbmArch::Gp100,
+    boot0_arch: 0x130,
+    boot0_impl: 0x0,
+    fbpa_cfg_base: GP100_HBMPLL_CFG_BASE,
+    fbpa_coeff_base: GP100_HBMPLL_COEFF_BASE,
+    fbpa_stride: FBPA_STRIDE,
+    coeff_write_reg: GP100_HBMPLL_COEFF_BC,
+    plm_reg: None,
+    plm_write_l0_mask: 0,
+    sites: &GP100_HBMPLL_SITES,
+    expected_mdiv: STOCK_MDIV,
+    expected_pldiv: STOCK_PLDIV,
+    min_ndiv: GP100_MIN_NDIV,
+    stock_ndiv: GP100_STOCK_NDIV,
+    max_safe_ndiv: GP100_MAX_SAFE_NDIV,
+    backoff_ladder: &GP100_BACKOFF_LADDER,
+};
+
+/// GV100 (`Tesla V100` / `CMP 100-210`) HBM2 profile (`_nv020153rm`).
+pub const PROFILE_GV100: HbmArchProfile = HbmArchProfile {
+    arch: HbmArch::Gv100,
+    boot0_arch: 0x140,
+    boot0_impl: 0x0,
+    fbpa_cfg_base: FBPA_CFG_BASE,
+    fbpa_coeff_base: FBPA_COEFF_BASE,
+    fbpa_stride: FBPA_STRIDE,
+    coeff_write_reg: HBMPLL_COEFF_MC,
+    plm_reg: None,
+    plm_write_l0_mask: 0,
+    sites: &GV100_HBMPLL_SITES,
+    expected_mdiv: STOCK_MDIV,
+    expected_pldiv: STOCK_PLDIV,
+    min_ndiv: MIN_STOCK_NDIV,
+    stock_ndiv: STOCK_V100_NDIV,
+    max_safe_ndiv: MAX_SAFE_NDIV,
+    backoff_ladder: &HBM_BACKOFF_LADDER,
+};
+
+/// GA100 (`A100` / `CMP 170HX`) HBM2e profile (`170tune` / `cmpunlocker`).
+pub const PROFILE_GA100: HbmArchProfile = HbmArchProfile {
+    arch: HbmArch::Ga100,
+    boot0_arch: 0x170,
+    boot0_impl: 0x0,
+    fbpa_cfg_base: FBPA_CFG_BASE,
+    fbpa_coeff_base: FBPA_COEFF_BASE,
+    fbpa_stride: FBPA_STRIDE,
+    coeff_write_reg: HBMPLL_COEFF_MC,
+    plm_reg: Some(GA100_HBMPLL_PLM),
+    plm_write_l0_mask: GA100_PLM_WRITE_L0,
+    sites: &GA100_HBMPLL_SITES,
+    expected_mdiv: 1,
+    expected_pldiv: 1,
+    min_ndiv: GA100_MIN_NDIV,
+    stock_ndiv: GA100_STOCK_NDIV,
+    max_safe_ndiv: GA100_MAX_SAFE_NDIV,
+    backoff_ladder: &GA100_BACKOFF_LADDER,
+};
+
+/// Resolves the static [`HbmArchProfile`] matching `PMC_BOOT_0`, if any.
+#[inline]
+pub const fn profile_for_boot0(boot0: u32) -> Option<&'static HbmArchProfile> {
+    if PROFILE_GP100.matches_boot0(boot0) {
+        Some(&PROFILE_GP100)
+    } else if PROFILE_GV100.matches_boot0(boot0) {
+        Some(&PROFILE_GV100)
+    } else if PROFILE_GA100.matches_boot0(boot0) {
+        Some(&PROFILE_GA100)
+    } else {
+        None
+    }
+}
+
+fn check_profile_canary(io: &mut impl RegisterIo, profile: &HbmArchProfile) -> bool {
+    match safe_read(io, PMC_BOOT_0) {
+        Some(boot0) => profile.matches_boot0(boot0),
+        None => false,
+    }
+}
+
+/// Checks whether host level-0 writes to the HBMPLL COEFF register are permitted.
+pub fn check_plm_writable(io: &mut impl RegisterIo, profile: &HbmArchProfile) -> HbmPlmStatus {
+    let Some(plm_reg) = profile.plm_reg else {
+        return HbmPlmStatus::Writable;
+    };
+    let Some(raw_plm) = safe_read(io, plm_reg) else {
+        return HbmPlmStatus::BusError;
+    };
+    if (raw_plm & profile.plm_write_l0_mask) != 0 {
+        HbmPlmStatus::Writable
+    } else {
+        HbmPlmStatus::Closed { raw_plm }
+    }
+}
+
+/// Surveys all active HBMPLL sites for `profile`; returns `Some(coeff)` iff every site is
+/// locked (without all-ones / PRI bus errors), agrees on the same coefficient, and passes
+/// `PMC_BOOT_0` canary before and after.
+pub fn survey_hbm_for_profile(
+    io: &mut impl RegisterIo,
+    profile: &HbmArchProfile,
+) -> Option<HbmCoeff> {
+    if profile.sites.is_empty() || !check_profile_canary(io, profile) {
+        return None;
+    }
+    let mut first = 0u32;
+    let mut idx = 0usize;
+    while idx < profile.sites.len() {
+        let site = profile.sites[idx];
+        let cfg = safe_read(io, profile.site_cfg(site))?;
+        let coeff = safe_read(io, profile.site_coeff(site))?;
+        if (cfg & CFG_PLL_LOCK) == 0 {
+            return None;
+        }
+        if idx == 0 {
+            first = coeff;
+        } else if coeff != first {
+            return None;
+        }
+        idx += 1;
+    }
+    if !check_profile_canary(io, profile) {
+        return None;
+    }
+    Some(HbmCoeff(first))
+}
+
+fn program_coeff_for_profile(
+    io: &mut impl RegisterIo,
+    profile: &HbmArchProfile,
+    coeff: HbmCoeff,
+    mut delay_us: impl FnMut(u32),
+) -> Option<u32> {
+    if profile.sites.is_empty() || !check_profile_canary(io, profile) {
+        return None;
+    }
+    if check_plm_writable(io, profile) != HbmPlmStatus::Writable {
+        return None;
+    }
+    io.write32(profile.coeff_write_reg, coeff.0).ok()?;
+    let _ = safe_read(io, profile.site_coeff(profile.sites[0]))?;
+    if !check_profile_canary(io, profile) {
+        return None;
+    }
+    let mut elapsed_us = 0u32;
+    let mut polls = 0u32;
+    while polls < LOCK_TIMEOUT_POLLS {
+        let mut all_locked = true;
+        let mut idx = 0usize;
+        while idx < profile.sites.len() {
+            let site = profile.sites[idx];
+            match safe_read(io, profile.site_cfg(site)) {
+                Some(cfg) if (cfg & CFG_PLL_LOCK) != 0 => {}
+                _ => {
+                    all_locked = false;
+                    break;
+                }
+            }
+            idx += 1;
+        }
+        if all_locked {
+            let confirmed = survey_hbm_for_profile(io, profile)?;
+            if confirmed == coeff {
+                return Some(elapsed_us);
+            }
+            return None;
+        }
+        delay_us(LOCK_POLL_US);
+        elapsed_us = elapsed_us.saturating_add(LOCK_POLL_US);
+        polls += 1;
+    }
+    None
+}
+
+/// Programs a GP100 / GV100 / GA100 HBM PLL to `target_ndiv` (clamped to the profile's
+/// safe range), verifying PLM (on GA100), all-site PLL lock, and readback, with automatic
+/// rollback to `from` on failure.
+///
+/// Returns [`HbmUnlockStatus::Skipped`] when `target_ndiv == 0`, silicon does not match
+/// `profile`, or GA100 PLM is closed (`WRITE_L0 == 0`).
+pub fn set_hbm_ndiv_for_profile(
+    io: &mut impl RegisterIo,
+    profile: &HbmArchProfile,
+    target_ndiv: u8,
+    mut delay_us: impl FnMut(u32),
+) -> HbmUnlockStatus {
+    if target_ndiv == 0 || !check_profile_canary(io, profile) {
+        return HbmUnlockStatus::Skipped;
+    }
+    if check_plm_writable(io, profile) != HbmPlmStatus::Writable {
+        return HbmUnlockStatus::Skipped;
+    }
+    let target = target_ndiv.clamp(profile.min_ndiv, profile.max_safe_ndiv);
+    let Some(from) = survey_hbm_for_profile(io, profile) else {
+        return HbmUnlockStatus::FailedRolledBack;
+    };
+    if from.mdiv() != profile.expected_mdiv
+        || from.pldiv() != profile.expected_pldiv
+        || from.ndiv() < profile.min_ndiv
+        || from.ndiv() > profile.max_safe_ndiv
+    {
+        return HbmUnlockStatus::Skipped;
+    }
+    if from.ndiv() == target {
+        return HbmUnlockStatus::AlreadyAtOrAbove { current: from };
+    }
+    let to = from.with_ndiv(target);
+    match program_coeff_for_profile(io, profile, to, &mut delay_us) {
+        Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
+        None => {
+            let _ = program_coeff_for_profile(io, profile, from, &mut delay_us);
+            HbmUnlockStatus::FailedRolledBack
+        }
+    }
+}
+
+/// Restores a GP100 / GV100 / GA100 HBM PLL back to `original` on teardown.
+pub fn restore_hbm_for_profile(
+    io: &mut impl RegisterIo,
+    profile: &HbmArchProfile,
+    original: HbmCoeff,
+    delay_us: impl FnMut(u32),
+) -> bool {
+    program_coeff_for_profile(io, profile, original, delay_us).is_some()
+}
+
+/// Resolves the effective NDIV override for a PCI BDF (`map` overrides `global`, with an
+/// explicit `0` entry forcing stock even if `global > 0`).
+pub fn effective_hbm_ndiv_for_bdf(
+    global_ndiv: u32,
+    map_spec: &[u8],
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> u8 {
+    let raw = if !map_spec.is_empty() {
+        parse_bdf_clock_override_bytes(map_spec, domain, bus, dev, func).unwrap_or(global_ndiv)
+    } else {
+        global_ndiv
+    };
+    if raw > u32::from(u8::MAX) {
+        u8::MAX
+    } else {
+        raw as u8
+    }
+}
+
+/// Multi-generation HBM2/HBM2e runtime clock session with baseline restore & backoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultiGenHbmSession {
+    pub profile: &'static HbmArchProfile,
+    pub state: HbmSessionState,
+    pub baseline: Option<HbmCoeff>,
+    pub active_ndiv: u8,
+    pub current_khz: u32,
+}
+
+impl MultiGenHbmSession {
+    /// Surveys baseline HBMPLL state for `profile` and, if `target_ndiv > 0`, applies it.
+    pub fn begin(
+        io: &mut impl RegisterIo,
+        profile: &'static HbmArchProfile,
+        target_ndiv: u8,
+        mut delay_us: impl FnMut(u32),
+    ) -> (Self, HbmUnlockStatus) {
+        let Some(base) = survey_hbm_for_profile(io, profile) else {
+            return (
+                Self {
+                    profile,
+                    state: HbmSessionState::SurveyFailed,
+                    baseline: None,
+                    active_ndiv: profile.stock_ndiv,
+                    current_khz: 0,
+                },
+                HbmUnlockStatus::FailedRolledBack,
+            );
+        };
+        let st = set_hbm_ndiv_for_profile(io, profile, target_ndiv, &mut delay_us);
+        match st {
+            HbmUnlockStatus::Unlocked { from, to, .. } => (
+                Self {
+                    profile,
+                    state: HbmSessionState::Ready,
+                    baseline: Some(from),
+                    active_ndiv: to.ndiv(),
+                    current_khz: to.khz(),
+                },
+                st,
+            ),
+            HbmUnlockStatus::AlreadyAtOrAbove { current } => (
+                Self {
+                    profile,
+                    state: HbmSessionState::Ready,
+                    baseline: Some(base),
+                    active_ndiv: current.ndiv(),
+                    current_khz: current.khz(),
+                },
+                st,
+            ),
+            HbmUnlockStatus::Skipped => (
+                Self {
+                    profile,
+                    state: HbmSessionState::Ready,
+                    baseline: Some(base),
+                    active_ndiv: base.ndiv(),
+                    current_khz: base.khz(),
+                },
+                st,
+            ),
+            HbmUnlockStatus::FailedRolledBack => {
+                let (state, active, khz) = match survey_hbm_for_profile(io, profile) {
+                    Some(cur) => (HbmSessionState::RolledBack, cur.ndiv(), cur.khz()),
+                    None => (HbmSessionState::ClockUnknown, base.ndiv(), 0),
+                };
+                (
+                    Self {
+                        profile,
+                        state,
+                        baseline: Some(base),
+                        active_ndiv: active,
+                        current_khz: khz,
+                    },
+                    st,
+                )
+            }
+        }
+    }
+
+    /// Steps down one stability ladder rung if live ECC or compute instability is observed.
+    pub fn step_down_on_instability(
+        &mut self,
+        io: &mut impl RegisterIo,
+        delay_us: impl FnMut(u32),
+    ) -> Option<HbmUnlockStatus> {
+        if self.state != HbmSessionState::Ready {
+            return None;
+        }
+        let next = self.profile.next_lower_ndiv(self.active_ndiv)?;
+        let st = set_hbm_ndiv_for_profile(io, self.profile, next, delay_us);
+        if let HbmUnlockStatus::Unlocked { to, .. }
+        | HbmUnlockStatus::AlreadyAtOrAbove { current: to } = st
+        {
+            self.active_ndiv = to.ndiv();
+            self.current_khz = to.khz();
+        }
+        Some(st)
+    }
+
+    /// Restores the factory baseline HBMPLL coefficient on teardown.
+    pub fn restore(&mut self, io: &mut impl RegisterIo, mut delay_us: impl FnMut(u32)) -> bool {
+        let Some(base) = self.baseline else {
+            return false;
+        };
+        if !restore_hbm_for_profile(io, self.profile, base, &mut delay_us) {
+            self.state = HbmSessionState::ClockUnknown;
+            self.current_khz = 0;
+            return false;
+        }
+        self.active_ndiv = base.ndiv();
+        self.current_khz = base.khz();
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,5 +1545,157 @@ mod tests {
         assert_eq!(parse_bdf_clock_override(spec, 0, 0x81, 0, 1), Some(74));
         assert_eq!(parse_bdf_clock_override(spec, 0, 0xc1, 0, 0), None);
         assert_eq!(parse_bdf_clock_override("", 0, 0x81, 0, 0), None);
+    }
+
+    struct MockMultiGenHbm {
+        boot0: u32,
+        profile: &'static HbmArchProfile,
+        plm: u32,
+        coeff: [u32; 16],
+        cfg: [u32; 16],
+        writes: usize,
+        last_write_reg: u32,
+        inject_all_ones_cfg_after_write: bool,
+    }
+
+    impl MockMultiGenHbm {
+        fn new(boot0: u32, profile: &'static HbmArchProfile, ndiv: u8, plm: u32) -> Self {
+            let c = ((profile.expected_pldiv as u32) << 16)
+                | ((ndiv as u32) << 8)
+                | (profile.expected_mdiv as u32);
+            Self {
+                boot0,
+                profile,
+                plm,
+                coeff: [c; 16],
+                cfg: [CFG_PLL_LOCK; 16],
+                writes: 0,
+                last_write_reg: 0,
+                inject_all_ones_cfg_after_write: false,
+            }
+        }
+    }
+
+    impl RegisterIo for MockMultiGenHbm {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if is_forbidden_read(offset) {
+                panic!("forbidden multicast PRI read at 0x{offset:x}");
+            }
+            if offset == PMC_BOOT_0 {
+                return Ok(self.boot0);
+            }
+            if self.profile.plm_reg == Some(offset) {
+                return Ok(self.plm);
+            }
+            for &site in self.profile.sites {
+                if offset == self.profile.site_cfg(site) {
+                    if self.inject_all_ones_cfg_after_write && self.writes > 0 {
+                        return Ok(u32::MAX);
+                    }
+                    return Ok(self.cfg[site as usize]);
+                }
+                if offset == self.profile.site_coeff(site) {
+                    return Ok(self.coeff[site as usize]);
+                }
+            }
+            Ok(0)
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.writes += 1;
+            self.last_write_reg = offset;
+            if offset == self.profile.coeff_write_reg {
+                for &site in self.profile.sites {
+                    self.coeff[site as usize] = value;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn profile_selection_matches_gp100_gv100_ga100_and_rejects_others() {
+        assert_eq!(
+            profile_for_boot0(0x1300_00a1).map(|p| p.arch),
+            Some(HbmArch::Gp100)
+        );
+        assert_eq!(
+            profile_for_boot0(0x1400_00a1).map(|p| p.arch),
+            Some(HbmArch::Gv100)
+        );
+        assert_eq!(
+            profile_for_boot0(0x1700_00a1).map(|p| p.arch),
+            Some(HbmArch::Ga100)
+        );
+        assert_eq!(profile_for_boot0(0x1320_00a1), None); // GP102 GDDR5X
+        assert_eq!(profile_for_boot0(0x1720_00a1), None); // GA102 GDDR6X
+        assert_eq!(profile_for_boot0(u32::MAX), None);
+    }
+
+    #[test]
+    fn gp100_p100_unlock_backoff_and_restore_use_4_sites_and_broadcast_reg() {
+        let mut mock = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+        let base = survey_hbm_for_profile(&mut mock, &PROFILE_GP100).unwrap();
+        assert_eq!(base.ndiv(), 53);
+        assert_eq!(base.khz(), 715_500); // 715.5 MHz
+
+        let (mut sess, st) = MultiGenHbmSession::begin(&mut mock, &PROFILE_GP100, 62, |_| {});
+        assert!(matches!(st, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 62));
+        assert_eq!(mock.last_write_reg, GP100_HBMPLL_COEFF_BC);
+        assert_eq!(sess.active_ndiv, 62);
+        assert_eq!(sess.current_khz, 837_000); // 837.0 MHz
+
+        // Backoff steps down ladder 62 -> 58.
+        let step = sess.step_down_on_instability(&mut mock, |_| {}).unwrap();
+        assert!(matches!(step, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 58));
+        assert_eq!(sess.active_ndiv, 58);
+
+        // Teardown restores exact stock 715.5 MHz (NDIV 53).
+        assert!(sess.restore(&mut mock, |_| {}));
+        assert_eq!(sess.active_ndiv, 53);
+        assert_eq!(sess.current_khz, 715_500);
+    }
+
+    #[test]
+    fn ga100_rejects_closed_plm_and_unlocks_when_plm_write_l0_open() {
+        // Stock GA100 with closed PLM (0xFFFF_FFCF -> bit 4 = 0): zero writes!
+        let mut closed =
+            MockMultiGenHbm::new(0x1700_00a1, &PROFILE_GA100, GA100_STOCK_NDIV, 0xffff_ffcf);
+        assert_eq!(
+            check_plm_writable(&mut closed, &PROFILE_GA100),
+            HbmPlmStatus::Closed {
+                raw_plm: 0xffff_ffcf
+            }
+        );
+        let st = set_hbm_ndiv_for_profile(&mut closed, &PROFILE_GA100, 70, |_| {});
+        assert_eq!(st, HbmUnlockStatus::Skipped);
+        assert_eq!(closed.writes, 0);
+
+        // Unlocked GA100 (CMP 170HX PLM 0xFFFF_FFDF -> bit 4 = 1): 1728 -> 1890 MHz!
+        let mut open =
+            MockMultiGenHbm::new(0x1700_00a1, &PROFILE_GA100, GA100_STOCK_NDIV, 0xffff_ffdf);
+        let base = survey_hbm_for_profile(&mut open, &PROFILE_GA100).unwrap();
+        assert_eq!(base.ndiv(), 64);
+        assert_eq!(base.khz(), 1_728_000);
+
+        let (mut sess, st2) = MultiGenHbmSession::begin(&mut open, &PROFILE_GA100, 70, |_| {});
+        assert!(matches!(st2, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 70));
+        assert_eq!(open.last_write_reg, HBMPLL_COEFF_MC);
+        assert_eq!(sess.current_khz, 1_890_000);
+
+        assert!(sess.restore(&mut open, |_| {}));
+        assert_eq!(sess.active_ndiv, 64);
+        assert_eq!(sess.current_khz, 1_728_000);
+    }
+
+    #[test]
+    fn ga100_all_ones_false_lock_triggers_rollback() {
+        let mut mock =
+            MockMultiGenHbm::new(0x1700_00a1, &PROFILE_GA100, GA100_STOCK_NDIV, 0xffff_ffdf);
+        mock.inject_all_ones_cfg_after_write = true;
+        let st = set_hbm_ndiv_for_profile(&mut mock, &PROFILE_GA100, 72, |_| {});
+        assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
+        // Rollback wrote the stock NDIV back after the failed lock attempt.
+        assert_eq!(HbmCoeff(mock.coeff[0]).ndiv(), GA100_STOCK_NDIV);
     }
 }

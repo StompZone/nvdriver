@@ -55,6 +55,23 @@ unsafe extern "C" {
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_vram_limit_mb() -> u32;
+    fn nv_rs_ga100_hbm_ndiv() -> u32;
+    fn nv_rs_ga100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_hbm_clock_arch_log(
+        arch_id: u32,
+        from_khz: u32,
+        to_khz: u32,
+        from_ndiv: u32,
+        to_ndiv: u32,
+        lock_us: u32,
+    );
+    fn nv_rs_pci_bdf(
+        pci: *mut c_void,
+        domain: *mut u16,
+        bus: *mut u8,
+        dev: *mut u8,
+        func: *mut u8,
+    ) -> bool;
 }
 
 /// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
@@ -418,6 +435,8 @@ pub(crate) struct Ga10xGsp {
     pub running: bool,
     pub in_lockdown: bool,
     pub last_os_error: u32,
+    /// Saved GA100 factory HBM2e `HbmCoeff` when `ga100_hbm_ndiv` tuned the PLL (`0` = untouched).
+    ga100_hbm_baseline: u32,
     seq_mismatch: u32,
     pub boot_id: nv_rs_core::gpu::chip_arch::BootId,
     pub fw_family: nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily,
@@ -2045,7 +2064,57 @@ impl Ga10xGsp {
             unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
             self.vbios = ptr::null_mut();
         }
+        // Opt-in GA100 (A100 / CMP 170HX) post-GSP HBM2e clock override (default 0=stock, #170).
+        if self.fw_family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga100 {
+            self.apply_opt_in_ga100_hbm();
+        }
         Ok(())
+    }
+    #[inline(never)]
+    fn apply_opt_in_ga100_hbm(&mut self) {
+        use nv_rs_core::gpu::hbm_clock::{
+            HbmArch, HbmUnlockStatus, PROFILE_GA100, effective_hbm_ndiv_for_bdf,
+            set_hbm_ndiv_for_profile,
+        };
+        let global_ndiv = unsafe { nv_rs_ga100_hbm_ndiv() };
+        let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+        let map_len =
+            unsafe { nv_rs_ga100_hbm_ndiv_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }
+                .min(256);
+        let mut dom = 0u16;
+        let mut bus = 0u8;
+        let mut dev = 0u8;
+        let mut func = 0u8;
+        let target = if map_len > 0
+            && unsafe { nv_rs_pci_bdf(self.pci, &mut dom, &mut bus, &mut dev, &mut func) }
+        {
+            let slice =
+                unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
+            effective_hbm_ndiv_for_bdf(global_ndiv, slice, dom, bus, dev, func)
+        } else if global_ndiv > u32::from(u8::MAX) {
+            u8::MAX
+        } else {
+            global_ndiv as u8
+        };
+        if target == 0 {
+            return;
+        }
+        let mut io = PciRegIo(self.pci);
+        if let HbmUnlockStatus::Unlocked { from, to, lock_us } =
+            set_hbm_ndiv_for_profile(&mut io, &PROFILE_GA100, target, busy_us)
+        {
+            self.ga100_hbm_baseline = from.0;
+            unsafe {
+                nv_rs_hbm_clock_arch_log(
+                    HbmArch::Ga100.log_id(),
+                    from.khz(),
+                    to.khz(),
+                    u32::from(from.ndiv()),
+                    u32::from(to.ndiv()),
+                    lock_us,
+                );
+            }
+        }
     }
     #[inline(never)]
     fn dump(&self, when: &'static [u8]) {
@@ -2075,6 +2144,16 @@ impl Ga10xGsp {
             self.error(b"unload: BAR0 reads all-ones (device gone)\0", 0, 0, 0, 0);
             self.running = false;
             return true;
+        }
+        if self.ga100_hbm_baseline != 0 {
+            let mut io = PciRegIo(self.pci);
+            let _ = nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
+                &mut io,
+                &nv_rs_core::gpu::hbm_clock::PROFILE_GA100,
+                nv_rs_core::gpu::hbm_clock::HbmCoeff(self.ga100_hbm_baseline),
+                busy_us,
+            );
+            self.ga100_hbm_baseline = 0;
         }
         if self.running {
             let un = [0u8; 8]; // rpc_unloading_guest_driver_v1F_07: bInPMTransition 0, bGc6Entering 0, newLevel 0
