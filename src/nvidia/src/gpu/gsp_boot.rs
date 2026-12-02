@@ -63,7 +63,7 @@ pub struct GspFwWprMeta {
     pub ls_ucode_version: u32,              // +0xec
     pub gsp_fw_heap_vf_partition_count: u8, // +0xf0
     pub flags: u8,                          // +0xf1
-    pub padding: [u8; 2],                   // +0xf2
+    pub paging_config: u16,                 // +0xf2 pagingConfig
     pub pmu_reserved_size: u32,             // +0xf4
     pub verified: u64,                      // +0xf8
 }
@@ -105,7 +105,7 @@ impl GspFwWprMeta {
             ls_ucode_version: 0,
             gsp_fw_heap_vf_partition_count: 0,
             flags: 0,
-            padding: [0; 2],
+            paging_config: 0,
             pmu_reserved_size: 0,
             verified: 0,
         }
@@ -115,16 +115,6 @@ impl GspFwWprMeta {
         self.magic == GSP_FW_WPR_META_MAGIC
             && self.revision == GSP_FW_WPR_META_REVISION
             && self.verified == GSP_FW_WPR_META_VERIFIED
-    }
-
-    /// Reads 620.70.06 `pagingConfig` (`+0xf2..+0xf4`, `NV_REG_STR_RM_GSP_PAGING_CONFIG`).
-    pub const fn paging_config(&self) -> u16 {
-        u16::from_le_bytes(self.padding)
-    }
-
-    /// Sets 620.70.06 `pagingConfig` (`+0xf2..+0xf4`, `NV_REG_STR_RM_GSP_PAGING_CONFIG`).
-    pub fn set_paging_config(&mut self, cfg: u16) {
-        self.padding = cfg.to_le_bytes();
     }
 
     /// Serializes this 256-byte `GspFwWprMeta` in little-endian wire layout into `out`.
@@ -173,8 +163,7 @@ impl GspFwWprMeta {
         put32(out, 0xec, self.ls_ucode_version);
         out[0xf0] = self.gsp_fw_heap_vf_partition_count;
         out[0xf1] = self.flags;
-        out[0xf2] = self.padding[0];
-        out[0xf3] = self.padding[1];
+        out[0xf2..0xf4].copy_from_slice(&self.paging_config.to_le_bytes());
         put32(out, 0xf4, self.pmu_reserved_size);
         put64(out, 0xf8, self.verified);
         Some(256)
