@@ -53,6 +53,9 @@ unsafe extern "C" {
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_ga10x_fill_acpi_sysinfo(pci: *mut c_void, sysinfo: *mut u8, len: u32);
     fn nv_rs_unlock_ada_tensor() -> bool;
+    fn nv_rs_dyn_bar1_p2p() -> bool;
+    fn nv_rs_unpriv_profiling() -> bool;
+    fn nv_rs_disable_ecc() -> bool;
     fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_vram_limit_mb() -> u32;
 }
@@ -1735,8 +1738,23 @@ impl Ga10xGsp {
             );
         }
         self.send(function::GSP_SET_SYSTEM_INFO, b.get())?;
-        let mut r = Bytes::zeroed(256)?;
-        let n = fw::write_registry(r.get()).map_err(fw_errno)?;
+        let reg_opts = fw::BootRegistryOptions {
+            enable_resizable_bar: true,
+            enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
+            unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
+            disable_ecc: unsafe { nv_rs_disable_ecc() },
+        };
+        if reg_opts.disable_ecc {
+            self.note(
+                b"SET_REGISTRY: RMEnableEcc=0 requested (disable_ecc=1)\0",
+                1,
+                0,
+                0,
+                0,
+            );
+        }
+        let mut r = Bytes::zeroed(512)?;
+        let n = fw::write_registry_with_options(r.get(), &reg_opts).map_err(fw_errno)?;
         self.send(function::SET_REGISTRY, &r.get()[..n])
     }
     #[inline]
@@ -2104,13 +2122,48 @@ impl Ga10xGsp {
                 );
             }
             let r = self.run(1, SEC2, 0xff, Some(0xff));
-            self.note(
-                b"booter-unload: result, WPR2 lo, hi\0",
-                r.err().unwrap_or(0) as u64,
-                u64::from(self.rd(0x1f_a824)),
-                u64::from(self.rd(0x1f_a828)),
-                0,
-            );
+            let wpr2_lo = self.rd(0x1f_a824);
+            let wpr2_hi = self.rd(0x1f_a828);
+            match r {
+                Err(e) => {
+                    self.error(
+                        b"booter-unload: transport failed (errno, WPR2 lo, hi)\0",
+                        e as u64,
+                        u64::from(wpr2_lo),
+                        u64::from(wpr2_hi),
+                        0,
+                    );
+                }
+                Ok((m0, m1)) => match fw::classify_booter_unload(m0, wpr2_lo, wpr2_hi) {
+                    fw::BooterUnloadOutcome::Clean => {
+                        self.note(
+                            b"booter-unload: result, WPR2 lo, hi\0",
+                            0,
+                            u64::from(wpr2_lo),
+                            u64::from(wpr2_hi),
+                            0,
+                        );
+                    }
+                    fw::BooterUnloadOutcome::MailboxError(code) => {
+                        self.error(
+                            b"booter-unload: failed (mbox0, mbox1, WPR2 lo, hi)\0",
+                            u64::from(code),
+                            u64::from(m1),
+                            u64::from(wpr2_lo),
+                            u64::from(wpr2_hi),
+                        );
+                    }
+                    fw::BooterUnloadOutcome::Wpr2StillUp { lo, hi } => {
+                        self.error(
+                            b"booter-unload: WPR2 still up after unload (lo, hi)\0",
+                            u64::from(lo),
+                            u64::from(hi),
+                            0,
+                            0,
+                        );
+                    }
+                },
+            }
         }
         if self.is_fmc_boot() {
             // Wait for GSP RISC-V core to halt/idle after UNLOADING_GUEST_DRIVER before resetting falcon.
