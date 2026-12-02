@@ -86,9 +86,15 @@ impl Stage {
     }
 }
 
-/// Translates a GV100 class ID to the corresponding Maxwell (`0x110`/`0x120`) or Pascal (`0x130`)
-/// class ID, or returns `None` when the class does not exist on that architecture (e.g. `0xc361`
-/// Volta doorbell / `0xc369` fault buffer on Maxwell).
+/// Translates a GV100 class ID to the corresponding Maxwell (`0x110`/`0x120`), Pascal (`0x130`),
+/// Turing (`0x160`), Ampere (`0x170`), Hopper (`0x180`), Ada (`0x190`), or Blackwell
+/// (`0x1a0`/`0x1b0`) class ID, or returns `None` when the class does not exist on that
+/// architecture (e.g. `0xc361` Volta doorbell / `0xc369` fault buffer on Maxwell).
+///
+/// 3D graphics classes (`0xc397` -> `0xb097`/`0xb197`/`0xc097`/`0xc197`/`0xc597`/`0xc697`/`0xc797`/
+/// `0xc997`/`0xcb97`/`0xcd97`) are attached to GR (`0xd334df00`), not `ENGINE_KERNEL_DISPLAY`,
+/// so headless and mining cards (`display_present == false`) continue to expose 3D render classes
+/// for PRIME offload (#172).
 pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
     match arch[0] {
         // Maxwell (GM10x / GM20x)
@@ -100,7 +106,7 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
             0xc361 | 0xc369 => None, // No Volta doorbell or replayable fault buffer on Maxwell
             other => Some(other),
         },
-        // Pascal (GP100 / GP102..GP108)
+        // Pascal (GP100 / GP102..GP108, P106-100 / P104-100 / P102-100)
         0x130 => match class {
             0xc36f => Some(0xc06f), // PASCAL_CHANNEL_GPFIFO_A
             0xc3c0 => Some(if arch[1] == 0 { 0xc0c0 } else { 0xc1c0 }), // PASCAL_COMPUTE_A/B
@@ -108,6 +114,46 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
             0xc3b5 => Some(if arch[1] == 0 { 0xc0b5 } else { 0xc1b5 }), // PASCAL_DMA_COPY_A/B
             0xc369 => Some(0xb069), // MAXWELL_FAULT_BUFFER_A
             0xc361 => None,         // No Volta doorbell on Pascal (`_nv040435rm` returns 0x56)
+            other => Some(other),
+        },
+        // Turing (TU10x / TU11x, CMP 30HX / 40HX / 50HX)
+        0x160 => match class {
+            0xc36f => Some(0xc46f), // TURING_CHANNEL_GPFIFO_A
+            0xc3c0 => Some(0xc5c0), // TURING_COMPUTE_A
+            0xc397 => Some(0xc597), // TURING_A
+            0xc3b5 => Some(0xc5b5), // TURING_DMA_COPY_A
+            other => Some(other),
+        },
+        // Ampere (GA100 / GA10x, CMP 70HX / 90HX / 170HX)
+        0x170 => match class {
+            0xc36f => Some(0xc56f), // AMPERE_CHANNEL_GPFIFO_A
+            0xc3c0 => Some(if arch[1] == 0 { 0xc6c0 } else { 0xc7c0 }), // AMPERE_COMPUTE_A/B
+            0xc397 => Some(if arch[1] == 0 { 0xc697 } else { 0xc797 }), // AMPERE_A/B
+            0xc3b5 => Some(0xc6b5), // AMPERE_DMA_COPY_A
+            other => Some(other),
+        },
+        // Hopper (GH100)
+        0x180 => match class {
+            0xc36f => Some(0xc86f), // HOPPER_CHANNEL_GPFIFO_A
+            0xc3c0 => Some(0xcbc0), // HOPPER_COMPUTE_A
+            0xc397 => Some(0xcb97), // HOPPER_A
+            0xc3b5 => Some(0xc8b5), // HOPPER_DMA_COPY_A
+            other => Some(other),
+        },
+        // Ada Lovelace (AD10x)
+        0x190 => match class {
+            0xc36f => Some(0xc56f), // AMPERE_CHANNEL_GPFIFO_A
+            0xc3c0 => Some(0xc9c0), // ADA_COMPUTE_A
+            0xc397 => Some(0xc997), // ADA_A
+            0xc3b5 => Some(0xc7b5), // AMPERE_DMA_COPY_B
+            other => Some(other),
+        },
+        // Blackwell (GB10x / GB20x)
+        0x1a0 | 0x1b0 => match class {
+            0xc36f => Some(0xc96f), // BLACKWELL_CHANNEL_GPFIFO_A
+            0xc3c0 => Some(0xcdc0), // BLACKWELL_COMPUTE_A
+            0xc397 => Some(0xcd97), // BLACKWELL_A
+            0xc3b5 => Some(0xc9b5), // BLACKWELL_DMA_COPY_A
             other => Some(other),
         },
         _ => Some(class),
@@ -203,5 +249,40 @@ mod tests {
         );
         assert_eq!(&list[..4], &0xfu32.to_le_bytes());
         assert_eq!(&list[12..], &0x93u32.to_le_bytes());
+    }
+
+    #[test]
+    fn headless_mining_cards_expose_arch_3d_classes_with_display_fused_off() {
+        // Verify Pascal (P106/P104/P102), Turing (CMP 30HX-50HX), Ampere (CMP 70HX/90HX),
+        // and Ada expose their architecture's 3D class even when display is fused off (#172).
+        let cases = [
+            ([0x130, 0, 0xa1], 0xc097u32, 0xc0c0u32), // GP100
+            ([0x130, 6, 0xa1], 0xc197u32, 0xc1c0u32), // GP106 (P106-100)
+            ([0x130, 4, 0xa1], 0xc197u32, 0xc1c0u32), // GP104 (P104-100)
+            ([0x130, 2, 0xa1], 0xc197u32, 0xc1c0u32), // GP102 (P102-100)
+            ([0x160, 8, 0xa1], 0xc597u32, 0xc5c0u32), // TU116 (CMP 30HX)
+            ([0x170, 2, 0xa1], 0xc797u32, 0xc7c0u32), // GA102 (CMP 90HX)
+            ([0x190, 2, 0xa1], 0xc997u32, 0xc9c0u32), // AD102
+        ];
+        for (arch, expected_3d, expected_compute) in cases {
+            let mut list = [0u8; 800];
+            let count = class_list_for_arch(arch, Stage::Swept(ABSENT), 200, &mut list)
+                .expect("headless class list must succeed");
+            let classes: Vec<u32> = (0..count as usize)
+                .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+                .collect();
+            assert!(
+                classes.contains(&expected_3d),
+                "arch {arch:#x?} missing 3D class {expected_3d:#x} when display fused off"
+            );
+            assert!(
+                classes.contains(&expected_compute),
+                "arch {arch:#x?} missing compute class {expected_compute:#x}"
+            );
+            assert!(
+                !classes.contains(&0x73),
+                "display-fused headless board should not expose NV04_DISPLAY_COMMON"
+            );
+        }
     }
 }

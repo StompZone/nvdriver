@@ -41,6 +41,13 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         route: Route::Proprietary,
     },
     Product {
+        device: 0x1d84,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 100-210 (GV100 Unlocked)",
+        route: Route::Proprietary,
+    },
+    Product {
         device: 0x20b9,
         subvendor: None,
         subdevice: None,
@@ -63,6 +70,13 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
     },
     Product {
         device: 0x220a,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 70HX (GA104 Unlocked)",
+        route: Route::BothGsp,
+    },
+    Product {
+        device: 0x220c,
         subvendor: None,
         subdevice: None,
         name: "NVIDIA CMP 70HX (GA104 Unlocked)",
@@ -459,16 +473,18 @@ mod tests {
     }
     #[test]
     fn cmp_mining_cards_admitted_and_named() {
+        // Headless Pascal P10x mining SKUs + Volta/Turing/Ampere CMP SKUs (#172).
         for device in [
-            0x1db8u16, 0x20b9u16, 0x1e09u16, 0x220du16, 0x220au16, 0x1f0bu16, 0x1f0cu16,
+            0x1c07u16, 0x1c09u16, 0x1b87u16, 0x1b07u16, 0x1db8u16, 0x1d84u16, 0x20b9u16, 0x2189u16,
+            0x1f0cu16, 0x1f0bu16, 0x1e09u16, 0x220au16, 0x220cu16, 0x220du16,
         ] {
             assert!(
                 pci_admitted(3, 2, 0x10de, device, 0x10de, 0),
-                "expected CMP card {device:#x} (3D controller) to be admitted"
+                "expected mining/CMP card {device:#x} (3D controller) to be admitted"
             );
             assert!(
                 product(device, 0, 0).is_some(),
-                "expected CMP card {device:#x} to resolve a product name"
+                "expected mining/CMP card {device:#x} to resolve a product name"
             );
         }
         assert_eq!(
