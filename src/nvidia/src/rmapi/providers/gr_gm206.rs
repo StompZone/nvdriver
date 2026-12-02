@@ -206,14 +206,25 @@ pub fn global_sm_order(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x20801227 `NV2080_CTRL_CMD_GR_GET_CAPS_V2`, recorded: seven capability words
-/// (0..=5 and 10), the rest of the block untouched. `cuInit` sends the block zeroed and
-/// the reply to that request was recorded twice — once by `target/grcaps_probe.c` and
-/// once by the ioctl capture of `cuInit` itself (`target/cuinit-capture-stock.jsonl`,
-/// seq 59) — and the two agree byte for byte. Caveat, recorded honestly: to a block the
-/// caller had pre-filled the original's reply is not an absolute write of this table
-/// (it changed scattered bytes and left word 0 alone), and that behaviour is not
-/// reproduced here; the request `cuInit` makes is.
+/// 0x20801227 `NV2080_CTRL_CMD_GR_GET_CAPS_V2` (`_nv058160rm` [D], 48 bytes). The
+/// params are `NV0080_CTRL_GR_GET_CAPS_V2_PARAMS`: a 23-byte `capsTbl` at offset 0,
+/// `grRouteInfo` at offset 24, and the `bCapsPopulated` NvBool at offset 40. `cuInit`
+/// sends the block zeroed — `bCapsPopulated` false — and the reply to that request was
+/// recorded twice, once by `target/grcaps_probe.c` and once by the ioctl capture of
+/// `cuInit` itself (`target/cuinit-capture-stock.jsonl`, seq 59); the two agree byte
+/// for byte, and the seven `CAPS` words below are that reply: the table, the untouched
+/// route info, and `bCapsPopulated` set to one.
+///
+/// When the caller sets `bCapsPopulated` the original does NOT rewrite a table it is
+/// told is already populated (recorded on the same card with the block pre-filled:
+/// `target/grcaps-stock-raw.log` cases B/C/E keep the caller's bytes where cases A/D
+/// with `bCapsPopulated` zero get the absolute write). The original still adjusts a
+/// few scattered bits of a pre-filled table, and those adjustments do not reduce to
+/// an input-independent mask — across two independent pre-fills (all `0xdd` vs all
+/// `0x5a`) the same input bit is cleared in one reply and kept in the other (bytes
+/// 17-20), so they are not implemented: a populated table is served back untouched,
+/// which is byte-exact for every caller that populates the table with a previous
+/// reply, and a stated deviation for garbage input.
 const CAPS: [(usize, u32); 7] = [
     (0, 0x0000_62b0),
     (1, 0x0100_0000),
@@ -225,6 +236,13 @@ const CAPS: [(usize, u32); 7] = [
 ];
 
 pub fn caps(params: &mut [u8]) -> NvStatus {
+    if params.len() < 44 {
+        return status::INVALID_ARGUMENT;
+    }
+    if u32::from_le_bytes(params[40..44].try_into().unwrap()) != 0 {
+        // `bCapsPopulated` is true: the table is the caller's already-populated one.
+        return status::OK;
+    }
     for (index, value) in CAPS {
         let at = 4 * index;
         if at + 4 > params.len() {
@@ -271,16 +289,54 @@ mod tests {
         zero_ptr[8..16].fill(0);
         let mut one = vec![0u8; 8];
         assert_eq!(gr_info(&zero_ptr, &mut one), status::INVALID_ARGUMENT);
-        let mut one = vec![0u8; 8];
-        one[0..4].copy_from_slice(&1u32.to_le_bytes());
-        one[4..8].copy_from_slice(&0x3au32.to_le_bytes());
-        assert_eq!(gr_info(&params, &mut one), status::INVALID_ARGUMENT);
-        let mut out_of_range = vec![0u8; 8];
-        out_of_range[0..4].copy_from_slice(&1u32.to_le_bytes());
-        out_of_range[4..8].copy_from_slice(&0x40u32.to_le_bytes());
-        assert_eq!(
-            gr_info(&params, &mut out_of_range),
-            status::INVALID_ARGUMENT
-        );
+
+        // Invalid indices must reach the index check itself, so the request must be
+        // well-formed: count 1 in `params` and the index in the request slot (bytes
+        // 0-3 of the nested entry). With count 58 the size check fires first and
+        // the index is never read.
+        let mut one_entry = params.clone();
+        one_entry[0..4].copy_from_slice(&1u32.to_le_bytes());
+        for (name, index) in [("max+1", 0x3au32), ("beyond", 0x40u32)] {
+            let mut entry = vec![0u8; 8];
+            entry[0..4].copy_from_slice(&index.to_le_bytes());
+            assert_eq!(
+                gr_info(&one_entry, &mut entry),
+                status::INVALID_ARGUMENT,
+                "index case {name}"
+            );
+        }
+        // The highest recorded index is valid and gets its recorded value.
+        let mut boundary = vec![0u8; 8];
+        boundary[0..4].copy_from_slice(&0x39u32.to_le_bytes());
+        assert_eq!(gr_info(&one_entry, &mut boundary), status::OK);
+        assert_eq!(word(&boundary, 4), INFO[0x39]);
+    }
+
+    #[test]
+    fn caps_follows_b_caps_populated() {
+        // `bCapsPopulated` false (what cuInit sends): the recorded reply, with the
+        // NvBool at offset 40 set to one.
+        let mut zeroed = vec![0u8; 48];
+        assert_eq!(caps(&mut zeroed), status::OK);
+        for &(index, value) in CAPS.iter() {
+            assert_eq!(word(&zeroed, 4 * index), value, "word {index}");
+        }
+        assert_eq!(word(&zeroed, 0x18), 0); // route info untouched
+
+        // `bCapsPopulated` true: the caller's table is served back untouched, the
+        // way the original leaves a table it is told is already populated.
+        let mut populated = vec![0u8; 48];
+        for (index, value) in CAPS.iter() {
+            populated[4 * index..4 * index + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        populated[0..4].copy_from_slice(&0x5a5a_5a5au32.to_le_bytes());
+        let before = populated.clone();
+        assert_eq!(caps(&mut populated), status::OK);
+        assert_eq!(populated, before);
+
+        // A short block is rejected before anything is written.
+        let mut short = vec![0u8; 40];
+        assert_eq!(caps(&mut short), status::INVALID_ARGUMENT);
+        assert!(short.iter().all(|&b| b == 0));
     }
 }
