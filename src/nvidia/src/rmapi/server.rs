@@ -336,6 +336,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.owner)
     }
+    /// The process a client was allocated by (`RmClient::ProcID`); 0 for a client the kernel made.
+    pub fn client_pid(&self, handle: u32) -> Option<u32> {
+        let slot = self.client_slot(handle)?;
+        self.clients[slot].map(|client| client.pid)
+    }
     /// Parent and class of a live object; the client's root object has parent 0.
     pub fn object(&self, client: u32, handle: u32) -> Option<ObjectRef> {
         self.client_slot(client)?;

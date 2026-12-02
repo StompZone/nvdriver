@@ -14,6 +14,7 @@ use crate::ga10x::{self, Ga10xGpu};
 use crate::ga10x_objects as objs;
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::rmapi::pid_info as pi;
 
 unsafe extern "C" {
     fn nv_rs_ga10x_note(
@@ -375,6 +376,33 @@ pub(crate) fn pre(
         return Some(0);
     }
     match cmd {
+        // NV2080_CTRL_CMD_GPU_GET_PIDS, NV2080_CTRL_CMD_GPU_GET_PID_INFO (NVML's process list): the kernel side's own.
+        // GSP-RM knows no processes and answers NOT_SUPPORTED.
+        pi::CMD_GET_PIDS if m.class == 0x2080 => {
+            let (id_type, id) = (rd(params, 0), rd(params, 4));
+            let st = get_pids(node, m.gpu, params);
+            wr(top, 28, st);
+            trace(
+                b"kernel-side: GET_PIDS (idType, id, processes, status)\0",
+                id_type,
+                id,
+                rd(params, 8),
+                st,
+            );
+            return Some(0);
+        }
+        pi::CMD_GET_PID_INFO if m.class == 0x2080 => {
+            let st = get_pid_info(node, m.gpu, params);
+            wr(top, 28, st);
+            trace(
+                b"kernel-side: GET_PID_INFO (entries, first pid, its result, status)\0",
+                rd(params, 0),
+                rd(params, 8),
+                rd(params, 16),
+                st,
+            );
+            return Some(0);
+        }
         // NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN
         0xc36f_0108 if is_gsp_channel_class(m.class) && params.len() >= 4 => {
             if let Some(token) = objs::work_submit_token(g, client, object) {
@@ -530,6 +558,62 @@ pub(crate) fn pre(
     }
     wr(top, 28, 0);
     Some(0)
+}
+
+/// `NV2080_CTRL_CMD_GPU_GET_PIDS`: the processes whose clients hold the asked object on this GPU
+/// (`gpuGetProcWithObject_IMPL`). The mirrors are the objects user clients have on it: a subdevice for
+/// `NV20_SUBDEVICE_0`, else an object of the asked class under one of the GPU's channels (a `ChannelDescendant`).
+#[inline(never)]
+fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
+    let query = match pi::pid_query(params) {
+        Ok(q) => q,
+        Err(st) => return st.0,
+    };
+    let mut count = 0;
+    for m in table().iter() {
+        if !m.used || m.gpu != gpu {
+            continue;
+        }
+        let holds = match query {
+            pi::PidQuery::Subdevice => m.class == 0x2080,
+            pi::PidQuery::ChannelObject(class) => {
+                m.class == class
+                    && find(m.client, m.parent).is_some_and(|p| is_gsp_channel_class(p.class))
+            }
+            pi::PidQuery::Nothing => false,
+        };
+        if holds {
+            let pid = node.server.client_pid(m.client).unwrap_or(0);
+            count = pi::pids_add(params, count, pid);
+            if count == pi::GET_PIDS_MAX {
+                break;
+            }
+        }
+    }
+    pi::pids_finish(params, count);
+    0
+}
+
+/// `NV2080_CTRL_CMD_GPU_GET_PID_INFO`: the video memory the clients of the asked processes hold on this GPU
+/// (`gpuFindClientInfoWithPidIterator_IMPL`, `_gpuCollectMemInfo`), from `Node`'s memory objects.
+#[inline(never)]
+fn get_pid_info(node: &mut Node, gpu: u32, params: &mut [u8]) -> u32 {
+    let count = match pi::pid_info_begin(params) {
+        Ok(n) => n,
+        Err(st) => return st.0,
+    };
+    let server = &node.server;
+    let r = node
+        .classes
+        .memory
+        .video_usage(gpu, |client, bytes, share| {
+            let pid = server.client_pid(client).unwrap_or(0);
+            pi::pid_info_add(params, count, pid, bytes, share);
+        });
+    match r {
+        Ok(()) => 0,
+        Err(st) => st.0,
+    }
 }
 
 /// Overrides client-VRAM heap indices (`HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12,
