@@ -470,6 +470,71 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     return 0;
 }
 
+/* nvidia_rs extension (not in NVIDIA's UVM ABI): export the video memory behind a CUDA device pointer as a
+ * dma-buf fd. libcuda's own cuMemGetHandleForAddressRange(DMA_BUF_FD) refuses this GPU in user space
+ * (CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED=0) before asking the kernel; this asks the kernel directly. Issued on
+ * the process's own /dev/nvidia-uvm VA-space fd (the one libcuda opened): [va, va + size) must lie inside one
+ * cuMemAlloc / cuMemMap external mapping of it, page aligned, and the memory's RM client must belong to rm_fd
+ * (an RM file the caller holds, as for NV_ESC_EXPORT_TO_DMABUF_FD). status is the NV_STATUS (0 = fd is valid). */
+#define NV_RS_UVM_EXPORT_DMABUF 0x4e520001u
+struct nv_rs_uvm_export_dmabuf_params {
+    u64 va;     /* IN: CUDA device pointer */
+    u64 size;   /* IN: bytes */
+    u32 flags;  /* IN: bit 0 = the dma-buf may be mmap()ed by the CPU (write-combined BAR1); others 0 */
+    s32 fd;     /* OUT */
+    u32 status; /* OUT */
+    s32 rm_fd;  /* IN: the RM control (or device) fd whose client owns the memory, as UVM's rmCtrlFd */
+};
+extern int nv_rs_uvm_file_external_object(void *file, u64 va, u64 len, u32 *client, u32 *object,
+                                          u64 *offset);
+extern int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 offset,
+                                            u64 size, bool allow_mmap, u32 *status_out);
+
+static long nv_rs_uvm_export_dmabuf(struct nv_rs_uvm_handle *handle, unsigned long arg)
+{
+    struct nv_rs_uvm_export_dmabuf_params p;
+    u32 client = 0, object = 0;
+    u64 offset = 0;
+    int rc;
+
+    if (!handle)
+        return -EBADFD;
+    if (copy_from_user(&p, (void __user *)arg, sizeof(p)))
+        return -EFAULT;
+    p.fd = -1;
+    p.status = 0;
+    if (p.flags & ~1u) {
+        p.status = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT */
+        goto out;
+    }
+    /* the lookup only reads this file's VA space; the export resolves the memory again under
+     * the RM API lock, so a mapping that changes in between exports memory the caller still
+     * owns or fails */
+    if (mutex_lock_interruptible(&nv_rs_uvm_lock))
+        return -ERESTARTSYS;
+    rc = nv_rs_uvm_file_external_object(handle->state, p.va, p.size, &client, &object, &offset);
+    mutex_unlock(&nv_rs_uvm_lock);
+    if (rc != 0) {
+        p.status = 0x0000001eu; /* NV_ERR_INVALID_ADDRESS: no external mapping covers [va, va + size) */
+    } else {
+        rc = nv_rs_rmapi_export_dmabuf_object(p.rm_fd, client, object, offset, p.size,
+                                              p.flags & 1u, &p.status);
+        if (rc == -ERESTARTSYS)
+            return rc; /* a signal, not a bad argument: restart the call */
+        if (rc >= 0)
+            p.fd = rc;
+    }
+    if (p.status != 0)
+        pr_info_ratelimited("nvidia_rs: UVM export dmabuf va=0x%llx size=0x%llx (client 0x%x memory 0x%x offset 0x%llx): status 0x%x\n",
+                            p.va, p.size, client, object, offset, p.status);
+out:
+    /* a failed copy-out leaves the fd in the caller's table (close_fd is not exported to modules):
+     * the process owns it and it goes with the process */
+    if (copy_to_user((void __user *)arg, &p, sizeof(p)))
+        return -EFAULT;
+    return 0;
+}
+
 static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
@@ -480,6 +545,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     u8 *buf = NULL;
     int route, rc;
 
+    if (cmd == NV_RS_UVM_EXPORT_DMABUF)
+        return nv_rs_uvm_export_dmabuf(handle, arg);
     route = nv_rs_uvm_route_size(cmd, &size);
     if (route < 0)
         return route;

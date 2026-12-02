@@ -1653,6 +1653,36 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
     }
 }
 
+/// nvidia_rs dma-buf export by GPU virtual address: the RM memory object of `[va, va + len)` in this UVM file's
+/// VA space. 0 and the outputs written, or -ENOENT when no external mapping covers the range.
+///
+/// # Safety
+/// `file` was initialized; the outputs are writable; the caller holds the UVM lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_external_object(
+    file: *mut UvmFile,
+    va: u64,
+    len: u64,
+    client: *mut u32,
+    object: *mut u32,
+    offset: *mut u64,
+) -> i32 {
+    unsafe {
+        if !valid(file) || client.is_null() || object.is_null() || offset.is_null() {
+            return EINVAL;
+        }
+        match (&*file).external_object(va, len) {
+            Some((c, o, off)) => {
+                ptr::write(client, c);
+                ptr::write(object, o);
+                ptr::write(offset, off);
+                0
+            }
+            None => -2, // ENOENT
+        }
+    }
+}
+
 /// # Safety
 /// `offset` is writable.
 #[unsafe(no_mangle)]
