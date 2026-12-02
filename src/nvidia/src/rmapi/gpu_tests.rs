@@ -2928,6 +2928,354 @@ fn status_code_escape_tracks_adapter_state() {
 }
 
 #[test]
+fn gm206_class_list_serves_the_recording_and_leaves_gv100_alone() {
+    use super::providers::class_db_gm206;
+
+    // PMC_BOOT_0 of the recorded card: architecture 0x12 in bits 28:24, implementation
+    // 0x06 in bits 23:20 — the tuple `hardware::chip_dispatch` matched against
+    // PMC_BOOT_42 when the bring-up selected HAL index 0x1c for this GTX 960.
+    let facts = GpuFacts::new(0x1260_00a1, 0x1401_10de, 0x3202_1462, 0xa1);
+    assert_eq!(facts.arch(), [0x120, 0x06, 0xa1]);
+    assert!(facts.is_gm206());
+    assert!(!v100(0).facts.unwrap().is_gm206());
+
+    fn gm206(minor: u32) -> Gpu {
+        Gpu {
+            card: CardInfo {
+                valid: 0,
+                pci_info: PciInfo {
+                    domain: 0,
+                    bus: 0x29,
+                    slot: 0,
+                    function: 0,
+                    vendor_id: 0x10de,
+                    device_id: 0x1401,
+                },
+                gpu_id: 0x2900,
+                interrupt_line: 0x29,
+                reg_address: 0x1200_0000,
+                reg_size: 0x100_0000,
+                fb_address: 0x4100_0000,
+                fb_size: 0x8000_0000,
+                minor_number: minor,
+                dev_name: [0; 10],
+            },
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: Some(GpuFacts::new(0x1260_00a1, 0x1401_10de, 0x3202_1462, 0xa1)),
+            opens: 0,
+        }
+    }
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gm206(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(res, 0);
+    let (res_sub, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(res_sub, 0);
+
+    let ctrl = |node: &mut Node, cmd: u32, object: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&object.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        let ptr: u64 = if params.is_empty() { 0 } else { 0x1000 };
+        req[16..24].copy_from_slice(&ptr.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+
+    // 0x800292: the recording, byte for byte — recorded from stock 580.159.04 on the
+    // GM206 (target/gm206-classlist-stock.txt), the state cuInit sees.
+    let mut list = std::vec![0xffu8; 804];
+    assert_eq!(
+        ctrl(&mut node, CMD_CLASS_LIST, device, &mut list),
+        status::OK.0
+    );
+    assert_eq!(word(&list, 0), class_db_gm206::SWEPT.len() as u32);
+    for (index, &class) in class_db_gm206::SWEPT.iter().enumerate() {
+        assert_eq!(word(&list, 4 + 4 * index), class, "class #{index}");
+    }
+    assert_eq!(word(&list, 4), 0x0000_000f);
+    assert_eq!(word(&list, 4 + 4 * 100), 0x0000_00de);
+
+    // 0x800201, count only (list pointer 0): the same recording's count.
+    let mut count_only = std::vec![0xffu8; 16];
+    count_only[8..16].fill(0);
+    assert_eq!(
+        ctrl(&mut node, 0x80_0201, device, &mut count_only),
+        status::OK.0
+    );
+    assert_eq!(word(&count_only, 0), 101);
+
+    // 0x20800170: the recorded engine list, with nothing written past it.
+    use super::providers::engines_gm206;
+    let mut engines = std::vec![0xa5u8; engines_gm206::ENGINES_BYTES];
+    assert_eq!(
+        ctrl(&mut node, CMD_ENGINES, subdevice, &mut engines),
+        status::OK.0
+    );
+    assert_eq!(word(&engines, 0), engines_gm206::TYPES.len() as u32);
+    for (index, &kind) in engines_gm206::TYPES.iter().enumerate() {
+        assert_eq!(word(&engines, 4 + 4 * index), kind, "engine #{index}");
+    }
+    assert_eq!(
+        word(&engines, 4 + 4 * engines_gm206::TYPES.len()),
+        0xa5a5_a5a5
+    );
+
+    // The floorsweeping-gated family, each answered from the recording
+    // (`providers::gr_gm206`, `providers::ce_gm206`), on the subdevice the way
+    // cuInit addresses them.
+    use super::providers::{ce_gm206, gr_gm206};
+
+    let mut gpc = std::vec![0u8; 24];
+    assert_eq!(
+        ctrl(&mut node, CMD_GR_GPC_MASK, subdevice, &mut gpc),
+        status::OK.0
+    );
+    assert_eq!(word(&gpc, 0x10), gr_gm206::GPC_MASK);
+    assert_eq!(word(&gpc, 0x14), 0); // nothing else written
+
+    for (gpc_id, expected) in [(0u32, 0x0fu32), (1, 0x0f)] {
+        let mut tpc = std::vec![0u8; 24];
+        tpc[0x10..0x14].copy_from_slice(&gpc_id.to_le_bytes());
+        assert_eq!(
+            ctrl(&mut node, CMD_GR_TPC_MASK, subdevice, &mut tpc),
+            status::OK.0
+        );
+        assert_eq!(word(&tpc, 0x14), expected, "gpcId {gpc_id}");
+    }
+    let mut tpc = std::vec![0u8; 24];
+    tpc[0x10..0x14].copy_from_slice(&2u32.to_le_bytes()); // only two GPCs are active
+    assert_eq!(
+        ctrl(&mut node, CMD_GR_TPC_MASK, subdevice, &mut tpc),
+        status::INVALID_ARGUMENT.0
+    );
+
+    let mut caps = std::vec![0u8; 48];
+    assert_eq!(
+        ctrl(&mut node, CMD_GR_CAPS_V2, subdevice, &mut caps),
+        status::OK.0
+    );
+    assert_eq!(
+        (word(&caps, 0), word(&caps, 0x14), word(&caps, 0x28)),
+        (0x0000_62b0, 0x0000_8005, 0x0000_0001)
+    );
+    assert_eq!(word(&caps, 0x18), 0); // untouched, and the caller sent zero
+
+    let mut order = std::vec![0x5au8; 0x2418];
+    assert_eq!(
+        ctrl(&mut node, CMD_GR_GLOBAL_SM_ORDER, subdevice, &mut order),
+        status::OK.0
+    );
+    assert_eq!(word(&order, 16), 0x0001_0000);
+    assert_eq!(word(&order, 140), 0x0003_0000);
+    assert_eq!(word(&order, 0x2400), 0x0008_0008); // 8 SMs, 8 TPCs
+    assert_eq!(word(&order, 144), 0x5a5a_5a5a); // per-SM area untouched
+
+    // The two queries cuInit sends (capture seq 62): type 2 on gpcId 0 and 1.
+    let mut fs = std::vec![0u8; 1928];
+    fs[0..2].copy_from_slice(&2u16.to_le_bytes());
+    fs[8..10].copy_from_slice(&2u16.to_le_bytes());
+    fs[16..20].copy_from_slice(&0u32.to_le_bytes());
+    fs[28..30].copy_from_slice(&2u16.to_le_bytes());
+    fs[36..40].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        ctrl(&mut node, CMD_GRMGR_FS_INFO, subdevice, &mut fs),
+        status::OK.0
+    );
+    assert_eq!(word(&fs, 12), 0); // query 0 status
+    assert_eq!(word(&fs, 32), 0); // query 1 status
+    assert_eq!(word(&fs, 40), 1); // logical id of gpcId 1
+
+    let mut ce = std::vec![0xddu8; 136];
+    assert_eq!(
+        ctrl(&mut node, CMD_CE_ALL_CAPS, subdevice, &mut ce),
+        status::OK.0
+    );
+    assert_eq!((word(&ce, 0), word(&ce, 4)), (0x0360_0360, 0x361));
+    assert_eq!(word(&ce, 0x80), 7);
+    assert_eq!(word(&ce, 8), 0); // the block was cleared
+    assert_eq!(ce.len(), ce_gm206::CAPS.len() * 4);
+
+    // The floorsweeping family that had no per-chip arm until now, each answered from the
+    // recording (`target/gm206-fs-stock.txt`, `-stock2.txt`, `-stock3.txt`).
+    let mut gpc_info = std::vec![0xffu8; 4];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            CMD_GPU_GET_FERMI_GPC_INFO,
+            subdevice,
+            &mut gpc_info
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&gpc_info, 0), gr_gm206::GPC_MASK);
+    // Every other parameter size is refused and left unwritten.
+    let mut gpc_info8 = std::vec![0xffu8; 8];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            CMD_GPU_GET_FERMI_GPC_INFO,
+            subdevice,
+            &mut gpc_info8
+        ),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(word(&gpc_info8, 0), 0xffff_ffff);
+
+    // 0x20800138: 0xf for the two active GPCs, 0x0 past them, and status 0x0 throughout —
+    // unlike the GV100 arm, which raises past the active mask.
+    for (gpc_id, expected) in [(0u32, 0x0fu32), (1, 0x0f), (2, 0), (5, 0), (8, 0)] {
+        let mut tpc = std::vec![0xa5u8; 8];
+        tpc[0..4].copy_from_slice(&gpc_id.to_le_bytes());
+        assert_eq!(
+            ctrl(&mut node, CMD_GPU_GET_FERMI_TPC_INFO, subdevice, &mut tpc),
+            status::OK.0,
+            "gpcId {gpc_id}"
+        );
+        assert_eq!(word(&tpc, 4), expected, "gpcId {gpc_id}");
+    }
+
+    // 0x20801234: the recorded 0x4 in range — neither the GV100 fallback's 0x7f nor a TPC
+    // mask — and INVALID_ARGUMENT past the active mask, which is the GV100 range.
+    for gpc_id in 0u32..2 {
+        let mut zc = std::vec![0xa5u8; 8];
+        zc[0..4].copy_from_slice(&gpc_id.to_le_bytes());
+        assert_eq!(
+            ctrl(&mut node, CMD_GR_ZCULL_MASK, subdevice, &mut zc),
+            status::OK.0,
+            "gpcId {gpc_id}"
+        );
+        assert_eq!(word(&zc, 4), gr_gm206::ZCULL_MASK_VALUE);
+        assert_eq!(word(&zc, 0), gpc_id);
+    }
+    let mut zc = std::vec![0xa5u8; 8];
+    zc[0..4].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        ctrl(&mut node, CMD_GR_ZCULL_MASK, subdevice, &mut zc),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(word(&zc, 4), 0xa5a5_a5a5); // untouched
+
+    // 0x20800139 and 0x20801237 answered identically on silicon: 0xf / 0x0 in range, the
+    // cut-off at gpcId 6 (5 answers, 6 does not), and nothing written when refused.
+    for cmd in [CMD_GPU_GET_FERMI_ZCULL_INFO, CMD_GR_PES_MASK] {
+        for (gpc_id, expected) in [(0u32, 0x0fu32), (1, 0x0f), (2, 0), (5, 0)] {
+            let mut p = std::vec![0xa5u8; 8];
+            p[0..4].copy_from_slice(&gpc_id.to_le_bytes());
+            assert_eq!(
+                ctrl(&mut node, cmd, subdevice, &mut p),
+                status::OK.0,
+                "cmd {cmd:#x} gpcId {gpc_id}"
+            );
+            assert_eq!(word(&p, 4), expected, "cmd {cmd:#x} gpcId {gpc_id}");
+        }
+        let mut p = std::vec![0xa5u8; 8];
+        p[0..4].copy_from_slice(&6u32.to_le_bytes());
+        assert_eq!(
+            ctrl(&mut node, cmd, subdevice, &mut p),
+            status::INVALID_ARGUMENT.0,
+            "cmd {cmd:#x}"
+        );
+        assert_eq!(word(&p, 4), 0xa5a5_a5a5, "cmd {cmd:#x}");
+    }
+
+    // A GV100 fixture keeps today's answer: the sweep ran, the display fuse was never
+    // read, so the GV100 stage stays NOT_SUPPORTED.
+    let mut gv100 = Box::new(Node::new());
+    gv100.gpus.add(v100(0)).unwrap();
+    gv100.gpu_open(0).unwrap();
+    let who2 = caller(0, false, 1);
+    let client2 = root(&mut gv100, &who2);
+    let (res2, device2) = alloc(
+        &mut gv100,
+        &who2,
+        client2,
+        CLASS_DEVICE,
+        &device_block(client2),
+    );
+    assert_eq!(res2, 0);
+    // The four floorsweeping controls are registered under the subdevice's export table
+    // (internal class 0x4b01b3, `control_table::object_method`), which the device class
+    // does not inherit — so they are issued on a subdevice, the way cuInit addresses them.
+    let (res_sub2, subdevice2) = alloc(&mut gv100, &who2, device2, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(res_sub2, 0);
+    let mut gv_list = std::vec![0xffu8; 804];
+    let ctrl2 = |node: &mut Node, object: u32, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client2.to_le_bytes());
+        req[4..8].copy_from_slice(&object.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who2,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+    assert_eq!(
+        ctrl2(&mut gv100, device2, CMD_CLASS_LIST, &mut gv_list),
+        status::NOT_SUPPORTED.0
+    );
+
+    // The four newly-branched controls keep their GV100 answers: the fuse-gated pair stays
+    // NOT_SUPPORTED on a fixture whose display fuse was never read, and the pair with a
+    // floorsweeping fallback keeps writing the fallback it wrote before.
+    let mut gv_gpc_info = std::vec![0xffu8; 4];
+    assert_eq!(
+        ctrl2(
+            &mut gv100,
+            subdevice2,
+            CMD_GPU_GET_FERMI_GPC_INFO,
+            &mut gv_gpc_info
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    let mut gv_tpc_info = std::vec![0xffu8; 8];
+    assert_eq!(
+        ctrl2(
+            &mut gv100,
+            subdevice2,
+            CMD_GPU_GET_FERMI_TPC_INFO,
+            &mut gv_tpc_info
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    let mut gv_zc = std::vec![0xa5u8; 8];
+    gv_zc[0..4].copy_from_slice(&0u32.to_le_bytes()); // gpcId 0, el prefill solo en el resto
+    assert_eq!(
+        ctrl2(&mut gv100, subdevice2, CMD_GR_ZCULL_MASK, &mut gv_zc),
+        status::OK.0
+    );
+    assert_eq!(word(&gv_zc, 4), 0x7f);
+    let mut gv_pes = std::vec![0xa5u8; 8];
+    gv_pes[0..4].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        ctrl2(&mut gv100, subdevice2, CMD_GR_PES_MASK, &mut gv_pes),
+        status::OK.0
+    );
+    assert_eq!(word(&gv_pes, 4), 0x7);
+}
+
+#[test]
 fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     use crate::rmapi::nvml_ctrl;
 
