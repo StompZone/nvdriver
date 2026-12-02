@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,10 @@ NVIDIA_RS_SYMVERS = ROOT / "kernel-open/Module.symvers"
 BRIDGE_KO = ROOT / "kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko"
 BRIDGE_SYMVERS = ROOT / "kernel-open/uvm_bridge/Module.symvers"
 REPORT_OUT = ROOT / "reports/uvm-symbol-conformance.json"
+
+
+def find_tool(name: str) -> str:
+    return shutil.which(name) or f"/sbin/{name}"
 
 
 def run(*args: str) -> str:
@@ -64,10 +69,29 @@ def parse_elf_symbols(path: Path) -> tuple[set[str], set[str]]:
     return defined, undefined
 
 
-def parse_modversions(path: Path) -> dict[str, str]:
+def has_modversions_section(ko_path: Path) -> bool:
+    for line in run("readelf", "-SW", str(ko_path)).splitlines():
+        if "__versions" in line.split():
+            return True
+    return False
+
+
+def parse_modversions(path: Path) -> dict[str, str] | None:
+    """Return symbol -> CRC mapping from __versions, or None if CONFIG_MODVERSIONS is off."""
     out: dict[str, str] = {}
     with uncompressed_ko(path) as ko:
-        for line in run("modprobe", "--dump-modversions", str(ko)).splitlines():
+        proc = subprocess.run(
+            [find_tool("modprobe"), "--dump-modversions", str(ko)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            if not has_modversions_section(ko):
+                return None
+            raise subprocess.CalledProcessError(
+                proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
+            )
+        for line in proc.stdout.splitlines():
             parts = line.split()
             if len(parts) == 2:
                 out[parts[1]] = parts[0]
@@ -83,66 +107,87 @@ def parse_symvers(path: Path) -> dict[str, str]:
     return out
 
 
-def main() -> int:
-    for p in (RUST_OBJ, NVIDIA_RS_KO, NVIDIA_RS_SYMVERS, BRIDGE_KO, BRIDGE_SYMVERS):
-        if not p.exists():
-            print(f"ERROR: missing build artifact: {p}", file=sys.stderr)
-            return 2
-
-    stock_uvm_ko = Path(run("modinfo", "-n", "nvidia-uvm").strip())
-    stock_nv_ko = Path(run("modinfo", "-n", "nvidia").strip())
-
-    _, stock_uvm_und = parse_elf_symbols(stock_uvm_ko)
-    stock_nv_def, _ = parse_elf_symbols(stock_nv_ko)
+def evaluate_conformance(
+    *,
+    stock_uvm_ko: str,
+    stock_nv_ko: str,
+    stock_uvm_und: set[str],
+    stock_nv_def: set[str],
+    stock_uvm_crcs: dict[str, str] | None,
+    bridge_symvers: dict[str, str],
+    bridge_def: set[str],
+    bridge_und: set[str],
+    bridge_modvers: dict[str, str] | None,
+    nv_rs_symvers: dict[str, str],
+    rust_def: set[str],
+) -> dict:
     required_uvm_syms = sorted(stock_uvm_und & stock_nv_def)
-
-    stock_uvm_crcs = parse_modversions(stock_uvm_ko)
-    bridge_symvers = parse_symvers(BRIDGE_SYMVERS)
-    bridge_def, bridge_und = parse_elf_symbols(BRIDGE_KO)
-    bridge_modvers = parse_modversions(BRIDGE_KO)
-
-    nv_rs_symvers = parse_symvers(NVIDIA_RS_SYMVERS)
-    rust_def, _ = parse_elf_symbols(RUST_OBJ)
-
     missing_bridge_exports = [s for s in required_uvm_syms if s not in bridge_symvers or s not in bridge_def]
-    crc_mismatches = [
-        {"symbol": s, "stock_crc": stock_uvm_crcs.get(s), "bridge_crc": bridge_symvers.get(s)}
-        for s in required_uvm_syms
-        if stock_uvm_crcs.get(s) != bridge_symvers.get(s)
-    ]
+
+    modversions_enabled = stock_uvm_crcs is not None and bridge_modvers is not None
+    modversions_mismatch = (stock_uvm_crcs is None) != (bridge_modvers is None)
+
+    if modversions_enabled:
+        assert stock_uvm_crcs is not None and bridge_modvers is not None
+        crc_mismatches = [
+            {"symbol": s, "stock_crc": stock_uvm_crcs.get(s), "bridge_crc": bridge_symvers.get(s)}
+            for s in required_uvm_syms
+            if stock_uvm_crcs.get(s) != bridge_symvers.get(s)
+        ]
+    elif modversions_mismatch:
+        crc_mismatches = [
+            {
+                "symbol": s,
+                "stock_crc": None if stock_uvm_crcs is None else stock_uvm_crcs.get(s),
+                "bridge_crc": None if bridge_modvers is None else bridge_symvers.get(s),
+            }
+            for s in required_uvm_syms
+        ]
+    else:
+        crc_mismatches = []
 
     bridge_nv_rs_imports = sorted(s for s in bridge_und if s.startswith("nv_rs_uvm_iface_"))
     missing_rust_defs = [s for s in bridge_nv_rs_imports if s not in rust_def]
     missing_nv_rs_exports = [s for s in bridge_nv_rs_imports if s not in nv_rs_symvers]
-    bridge_to_nv_rs_crc_mismatches = [
-        {"symbol": s, "bridge_crc": bridge_modvers.get(s), "nv_rs_crc": nv_rs_symvers.get(s)}
-        for s in bridge_nv_rs_imports
-        if bridge_modvers.get(s) != nv_rs_symvers.get(s)
-    ]
+    if bridge_modvers is not None:
+        bridge_to_nv_rs_crc_mismatches = [
+            {"symbol": s, "bridge_crc": bridge_modvers.get(s), "nv_rs_crc": nv_rs_symvers.get(s)}
+            for s in bridge_nv_rs_imports
+            if bridge_modvers.get(s) != nv_rs_symvers.get(s)
+        ]
+    elif modversions_mismatch:
+        bridge_to_nv_rs_crc_mismatches = [
+            {"symbol": s, "bridge_crc": None, "nv_rs_crc": nv_rs_symvers.get(s)}
+            for s in bridge_nv_rs_imports
+        ]
+    else:
+        bridge_to_nv_rs_crc_mismatches = []
+
     nv_rs_direct_uvm_collisions = sorted(s for s in nv_rs_symvers if s.startswith("nvUvmInterface"))
     required_uvm_iface_syms = [s for s in required_uvm_syms if s.startswith("nvUvmInterface")]
 
     checks = {
         "stock_uvm_required_symbol_count_76": len(required_uvm_iface_syms) == 76,
         "all_stock_uvm_symbols_exported_by_bridge": len(missing_bridge_exports) == 0,
-        "all_stock_uvm_modversions_crcs_match": len(crc_mismatches) == 0,
+        "all_stock_uvm_modversions_crcs_match": (not modversions_mismatch) and len(crc_mismatches) == 0,
         "all_76_rust_ffi_handlers_linked_and_exported": (
             len(bridge_nv_rs_imports) == 76
             and len(missing_rust_defs) == 0
             and len(missing_nv_rs_exports) == 0
         ),
-        "bridge_to_nvidia_rs_modversions_crcs_match": len(bridge_to_nv_rs_crc_mismatches) == 0,
+        "bridge_to_nvidia_rs_modversions_crcs_match": (not modversions_mismatch) and len(bridge_to_nv_rs_crc_mismatches) == 0,
         "no_direct_nvUvmInterface_collision_in_nvidia_rs": len(nv_rs_direct_uvm_collisions) == 0,
     }
     passed = all(checks.values())
 
-    report = {
+    return {
         "passed": passed,
-        "stock_uvm_ko": str(stock_uvm_ko),
-        "stock_nvidia_ko": str(stock_nv_ko),
+        "modversions_enabled": modversions_enabled,
+        "stock_uvm_ko": stock_uvm_ko,
+        "stock_nvidia_ko": stock_nv_ko,
         "required_symbol_count": len(required_uvm_syms),
         "bridge_exported_count": len(required_uvm_syms) - len(missing_bridge_exports),
-        "exact_crc_match_count": len(required_uvm_syms) - len(crc_mismatches),
+        "exact_crc_match_count": (len(required_uvm_syms) - len(crc_mismatches)) if modversions_enabled else 0,
         "rust_ffi_backing_count": len(bridge_nv_rs_imports),
         "checks": checks,
         "missing_bridge_exports": missing_bridge_exports,
@@ -152,14 +197,52 @@ def main() -> int:
         "bridge_to_nv_rs_crc_mismatches": bridge_to_nv_rs_crc_mismatches,
         "nv_rs_direct_uvm_collisions": nv_rs_direct_uvm_collisions,
     }
+
+
+def main() -> int:
+    for p in (RUST_OBJ, NVIDIA_RS_KO, NVIDIA_RS_SYMVERS, BRIDGE_KO, BRIDGE_SYMVERS):
+        if not p.exists():
+            print(f"ERROR: missing build artifact: {p}", file=sys.stderr)
+            return 2
+
+    modinfo = find_tool("modinfo")
+    stock_uvm_ko = Path(run(modinfo, "-n", "nvidia-uvm").strip())
+    stock_nv_ko = Path(run(modinfo, "-n", "nvidia").strip())
+
+    _, stock_uvm_und = parse_elf_symbols(stock_uvm_ko)
+    stock_nv_def, _ = parse_elf_symbols(stock_nv_ko)
+
+    stock_uvm_crcs = parse_modversions(stock_uvm_ko)
+    bridge_symvers = parse_symvers(BRIDGE_SYMVERS)
+    bridge_def, bridge_und = parse_elf_symbols(BRIDGE_KO)
+    bridge_modvers = parse_modversions(BRIDGE_KO)
+
+    nv_rs_symvers = parse_symvers(NVIDIA_RS_SYMVERS)
+    rust_def, _ = parse_elf_symbols(RUST_OBJ)
+
+    report = evaluate_conformance(
+        stock_uvm_ko=str(stock_uvm_ko),
+        stock_nv_ko=str(stock_nv_ko),
+        stock_uvm_und=stock_uvm_und,
+        stock_nv_def=stock_nv_def,
+        stock_uvm_crcs=stock_uvm_crcs,
+        bridge_symvers=bridge_symvers,
+        bridge_def=bridge_def,
+        bridge_und=bridge_und,
+        bridge_modvers=bridge_modvers,
+        nv_rs_symvers=nv_rs_symvers,
+        rust_def=rust_def,
+    )
+    passed = report["passed"]
     REPORT_OUT.parent.mkdir(parents=True, exist_ok=True)
     REPORT_OUT.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({
         "passed": passed,
-        "required_symbols": len(required_uvm_syms),
+        "modversions_enabled": report["modversions_enabled"],
+        "required_symbols": report["required_symbol_count"],
         "exact_crc_matches": report["exact_crc_match_count"],
         "rust_ffi_backing": report["rust_ffi_backing_count"],
-        "checks": checks,
+        "checks": report["checks"],
     }))
     return 0 if passed else 1
 

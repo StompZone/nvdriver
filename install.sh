@@ -165,9 +165,9 @@ if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
     echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
   done
 fi
-for m in nvidia_drm nvidia_modeset nvidia_uvm; do
+for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
   # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
-  # tolerate rmmod failure here so unbinding the PCI device and installing nvidia_rs can proceed cleanly.
+  # unload base nvidia last (#133, #177) and tolerate rmmod failure so install can proceed cleanly.
   module_list=$(lsmod)
   if grep -q "^$m " <<<"$module_list"; then
     sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; modprobe blacklist will keep it out after reboot." >&2
