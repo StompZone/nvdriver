@@ -27,5 +27,6 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
 void nv_rs_rmapi_file_post(u64 owner);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
+void nv_rs_rmapi_set_tensor_fp32_rate(u32 gpu_id, u8 rate);
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
 #endif

@@ -171,6 +171,7 @@ struct nv_rs_rmapi_gpu_node {
     struct pci_dev *pdev;
     u32 gpu_id;
     atomic_t runtime_start_users;
+    atomic_t tensor_fp32_rate;
     int minor_index;
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *proc_dir;
@@ -348,11 +349,24 @@ static int nv_rs_proc_cap_show(struct seq_file *m, void *v)
     return 0;
 }
 
+static const char *nv_rs_tensor_fp32_rate_str(int rate)
+{
+    switch (rate) {
+    case 1:
+        return "half";
+    case 2:
+        return "full";
+    default:
+        return "unknown";
+    }
+}
+
 static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
 {
     struct nv_rs_rmapi_gpu_node *node = m->private;
     u16 did = node && node->pdev ? node->pdev->device : 0;
     u32 irq = node && node->pdev ? node->pdev->irq : 0;
+    int rate = node ? atomic_read(&node->tensor_fp32_rate) : 0;
 
     (void)v;
     seq_printf(m, "Model: \t\t NVIDIA GPU (0x%04x)\n", did);
@@ -363,6 +377,7 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
     seq_puts(m, "DMA Size: \t 47 bits\n");
     seq_puts(m, "DMA Mask: \t 0x7fffffffffff\n");
     seq_printf(m, "Live PCI IRQ: \t %s\n", nv_rs_live_pci_irq() ? "Enabled" : "Disabled");
+    seq_printf(m, "Tensor FP32-Acc Rate: \t %s\n", nv_rs_tensor_fp32_rate_str(rate));
     return 0;
 }
 
@@ -1862,6 +1877,7 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->pdev = pdev;
         node->gpu_id = gpu_id;
+        atomic_set(&node->tensor_fp32_rate, 0);
         node->live = true;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     }
@@ -1893,6 +1909,23 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
     }
 #endif
     return minor;
+}
+
+void nv_rs_rmapi_set_tensor_fp32_rate(u32 gpu_id, u8 rate)
+{
+    unsigned long flags;
+    int i;
+
+    if (rate > 2)
+        rate = 0;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live && nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id) {
+            atomic_set(&nv_rs_rmapi_gpu_nodes[i].tensor_fp32_rate, (int)rate);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
 int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
