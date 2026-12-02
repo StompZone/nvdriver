@@ -125,6 +125,22 @@ pub const fn align_down(v: u64, a: u64) -> u64 {
     v & !(a - 1)
 }
 
+/// What one PD0 page of the BAR1 window covers: 256 PTEs of 2 MiB.
+pub const BAR1_PD0_SPAN: u64 = 512 << 20;
+
+/// The 1:1 video-memory window nvdriver's kernel side puts in BAR1: `(bytes, PD0 pages)`. It is as long as BAR1, but
+/// no longer than video memory rounded up to one PD0. BAR1 can be shorter than one PD0 covers (256 MiB when Resizable
+/// BAR is off or the resize found no room), so the page count rounds up and the last PD0 is partial. `None`: no BAR1
+/// or no video memory, or more than the 512 GiB the window's single PD1 page reaches.
+pub const fn bar1_identity_extent(bar1_size: u64, fb_length: u64) -> Option<(u64, usize)> {
+    let fb = align_up(fb_length, BAR1_PD0_SPAN);
+    let len = if bar1_size < fb { bar1_size } else { fb };
+    if len == 0 || len > (512 << 30) {
+        return None;
+    }
+    Some((len, len.div_ceil(BAR1_PD0_SPAN) as usize))
+}
+
 /// Main GR context buffer size matching 580.178.04 `kgraphicsGetMainCtxBufferSize_IMPL`
 /// (`bIncludeSubctxHeader = true`): when per-subcontext headers are supported (`0x20800a48`),
 /// round `gr_size[0]` (`0x20800a32`) up to 4 KiB and append `max_subctx * 4 KiB`
@@ -1495,5 +1511,38 @@ mod tests {
         assert_eq!(main_ctx_buffer_size(0x15_6000, 64, true), 0x19_6000);
         // Without per-subcontext header support, keep the raw base size.
         assert_eq!(main_ctx_buffer_size(0x9_d800, 64, false), 0x9_d800);
+    }
+
+    #[test]
+    fn bar1_identity_extent_rounds_the_last_pd0_up() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // GA107 (RTX A2000 8GB Laptop), BAR1 left at its 256 MiB power-on size: one partial PD0.
+        assert_eq!(
+            bar1_identity_extent(256 * MIB, 8 * GIB),
+            Some((256 * MIB, 1))
+        );
+        // The smallest size the card's Resizable BAR capability offers.
+        assert_eq!(bar1_identity_extent(64 * MIB, 8 * GIB), Some((64 * MIB, 1)));
+        // Whole PD0s are counted as before.
+        assert_eq!(
+            bar1_identity_extent(512 * MIB, 8 * GIB),
+            Some((512 * MIB, 1))
+        );
+        assert_eq!(bar1_identity_extent(8 * GIB, 8 * GIB), Some((8 * GIB, 16)));
+        // BAR1 longer than video memory: the window stops at video memory rounded up to one PD0.
+        assert_eq!(bar1_identity_extent(16 * GIB, 8 * GIB), Some((8 * GIB, 16)));
+        assert_eq!(
+            bar1_identity_extent(16 * GIB, 8 * GIB - 64 * MIB),
+            Some((8 * GIB, 16))
+        );
+        // No BAR1, no video memory, or more than one PD1 page reaches.
+        assert_eq!(bar1_identity_extent(0, 8 * GIB), None);
+        assert_eq!(bar1_identity_extent(256 * MIB, 0), None);
+        assert_eq!(bar1_identity_extent(1024 * GIB, 1024 * GIB), None);
+        assert_eq!(
+            bar1_identity_extent(512 * GIB, 512 * GIB),
+            Some((512 * GIB, 1024))
+        );
     }
 }

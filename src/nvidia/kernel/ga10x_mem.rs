@@ -283,15 +283,23 @@ impl Ga10xMem {
     /// Maps video memory 1:1 into BAR1 under GSP-RM's BAR1 root (2 MiB pages), then checks a word both ways. The
     /// extent is published (`bar1_mapped`) only once the invalidate and the check succeeded; on any failure the
     /// tables go back.
+    ///
+    /// The window can be shorter than video memory and shorter than one PD0 covers (`fw::bar1_identity_extent`). The
+    /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
     #[inline(never)]
     pub fn bar1_identity(&mut self) -> Result<(), i32> {
-        let len = self
-            .bar1_size
-            .min(fw::align_up(self.info.fb_length, 512 << 20));
-        let n_pd0 = (len >> 29) as usize; // one PD0 (256 x 2 MiB) per 512 MiB
-        if n_pd0 == 0 || len > (512 << 30) {
+        let Some((len, n_pd0)) = fw::bar1_identity_extent(self.bar1_size, self.info.fb_length)
+        else {
+            crate::ga10x_gsp::error(
+                self.regs.0,
+                b"BAR1 window: no usable extent (BAR1 bytes, video memory bytes)\0",
+                self.bar1_size,
+                self.info.fb_length,
+                0,
+                0,
+            );
             return Err(EINVAL);
-        }
+        };
         let root = self.info.bar1_pde;
         let old = self.rd64(root);
         let pd2 = self.alloc(0x1000, 0x1000);
