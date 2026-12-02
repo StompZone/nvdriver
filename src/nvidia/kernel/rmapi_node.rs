@@ -1320,6 +1320,7 @@ pub(crate) fn hbm_instability_epoch(gpu_id: u32) -> u32 {
 struct PowerLimitSlot {
     gpu_id: AtomicU32,
     limit_mw: AtomicU32,
+    activity_epoch: AtomicU32,
 }
 
 impl PowerLimitSlot {
@@ -1327,6 +1328,7 @@ impl PowerLimitSlot {
         Self {
             gpu_id: AtomicU32::new(0),
             limit_mw: AtomicU32::new(0),
+            activity_epoch: AtomicU32::new(0),
         }
     }
 }
@@ -1368,6 +1370,20 @@ pub(crate) fn set_gpu_power_limit_mw(gpu_id: u32, limit_mw: u32) {
 pub(crate) fn gpu_power_limit_mw(gpu_id: u32) -> u32 {
     power_limit_slot(gpu_id, false)
         .map(|slot| slot.limit_mw.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+#[inline]
+pub(crate) fn signal_gpu_activity(gpu_id: u32) {
+    if let Some(slot) = power_limit_slot(gpu_id, true) {
+        slot.activity_epoch.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[inline]
+pub(crate) fn gpu_activity_epoch(gpu_id: u32) -> u32 {
+    power_limit_slot(gpu_id, false)
+        .map(|slot| slot.activity_epoch.load(Ordering::Acquire))
         .unwrap_or(0)
 }
 
@@ -1996,18 +2012,41 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 owner,
                 value,
             );
-            // Sync live PMGR power limit (`0x2080e61e` `nvidia-smi -pl`) into per-GPU governor (#136).
-            if value == 0 && escape == 0x2a && top.len() >= 32 {
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if value == 0 {
+            // Sync live PMGR power limit (`0x2080e61e` `nvidia-smi -pl`) into per-GPU governor
+            // on ALL GPU paths (including Pre-GSP Volta/GV100 where `ga10x::any_active()` is false, #136).
+            if escape == 0x2a && top.len() >= 32 {
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
                 let st = u32::from_le_bytes([top[28], top[29], top[30], top[31]]);
-                if cmd == 0x2080_e61e && st == 0 {
+                if st == 0 {
                     if let Some(gid) =
                         (&*node).escape_target_gpu_id(escape, top, block(params, params_length))
                     {
-                        if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
-                            set_gpu_power_limit_mw(gid, f.power_limit_mw);
+                        if cmd == 0x2080_e61e {
+                            if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
+                                set_gpu_power_limit_mw(gid, f.power_limit_mw);
+                                unsafe extern "C" {
+                                    fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+                                }
+                                nv_rs_rmapi_set_power_cap_mw(gid, f.power_limit_mw);
+                            }
+                        } else if (cmd & 0xffff_0000) == 0xa06f_0000
+                            || (cmd & 0xffff_0000) == 0xc36f_0000
+                            || (cmd & 0xffff_0000) == 0xa06c_0000
+                        {
+                            // Channel/TSG schedule or kick control: wake idle P-state governor (#169).
+                            signal_gpu_activity(gid);
                         }
                     }
+                }
+            } else if escape == 0x2b {
+                // RM object/channel allocation targeting a GPU wakes idle P-state governor (#169).
+                if let Some(gid) =
+                    (&*node).escape_target_gpu_id(escape, top, block(params, params_length))
+                {
+                    signal_gpu_activity(gid);
                 }
             }
         }

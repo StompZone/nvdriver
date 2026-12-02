@@ -171,6 +171,10 @@ struct nv_rs_rmapi_gpu_node {
     struct pci_dev *pdev;
     u32 gpu_id;
     atomic_t runtime_start_users;
+    atomic_t idle_pstate_mode;
+    atomic64_t idle_pstate_transitions;
+    atomic64_t idle_pstate_total_secs;
+    atomic64_t power_cap_mw;
     int minor_index;
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *proc_dir;
@@ -366,11 +370,33 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
     return 0;
 }
 
+static const char *nv_rs_idle_pstate_mode_str(int mode)
+{
+    if (!nv_rs_idle_pstate())
+        return "disabled";
+    return mode == 1 ? "low-power" : "active";
+}
+
 static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
 {
+    struct nv_rs_rmapi_gpu_node *node = m->private;
+    int mode = node ? atomic_read(&node->idle_pstate_mode) : 0;
+    s64 transitions = node ? atomic64_read(&node->idle_pstate_transitions) : 0;
+    s64 idle_secs = node ? atomic64_read(&node->idle_pstate_total_secs) : 0;
+    s64 cap_mw = node ? atomic64_read(&node->power_cap_mw) : 0;
+
     (void)v;
     seq_puts(m, "Runtime D3 status:          Not supported\n");
-    seq_puts(m, "Video Memory:               Active\n\n");
+    seq_puts(m, "Video Memory:               Active\n");
+    seq_printf(m, "Idle P-State Governor:      %s\n", nv_rs_idle_pstate_mode_str(mode));
+    seq_printf(m, "Idle P-State Transitions:   %lld\n", (long long)transitions);
+    seq_printf(m, "Idle P-State Total Seconds: %lld\n", (long long)idle_secs);
+    if (cap_mw > 0)
+        seq_printf(m, "Power Limit Override:       %llu.%03llu W (%lld mW)\n\n",
+                   (unsigned long long)cap_mw / 1000ULL,
+                   (unsigned long long)cap_mw % 1000ULL, (long long)cap_mw);
+    else
+        seq_puts(m, "Power Limit Override:       Default\n\n");
     seq_puts(m, "GPU Hardware Support:\n");
     seq_puts(m, " Video Memory Self Refresh: Supported\n");
     seq_puts(m, " Video Memory Off:          Supported\n");
@@ -380,13 +406,16 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
 static int nv_rs_proc_gpu_registry_show(struct seq_file *m, void *v)
 {
     (void)v;
-    seq_printf(m, "RuntimeEngines=%u\nLivePciIrq=%u\nDynBar1P2P=%u\nUnlockAdaTensor=%u\nDisableEcc=%u\nUnprivProfiling=%u\n",
+    seq_printf(m, "RuntimeEngines=%u\nLivePciIrq=%u\nDynBar1P2P=%u\nUnlockAdaTensor=%u\nDisableEcc=%u\nUnprivProfiling=%u\nIdlePstate=%u\nIdlePstateDelayS=%u\nIdlePstateGpcKhz=%u\n",
                nv_rs_runtime_engines() ? 1u : 0u,
                nv_rs_live_pci_irq() ? 1u : 0u,
                nv_rs_dyn_bar1_p2p() ? 1u : 0u,
                nv_rs_unlock_ada_tensor() ? 1u : 0u,
                nv_rs_disable_ecc() ? 1u : 0u,
-               nv_rs_unpriv_profiling() ? 1u : 0u);
+               nv_rs_unpriv_profiling() ? 1u : 0u,
+               nv_rs_idle_pstate() ? 1u : 0u,
+               nv_rs_idle_pstate_delay_s(),
+               nv_rs_idle_pstate_gpc_khz());
     return 0;
 }
 
@@ -1862,6 +1891,10 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->pdev = pdev;
         node->gpu_id = gpu_id;
+        atomic_set(&node->idle_pstate_mode, 0);
+        atomic64_set(&node->idle_pstate_transitions, 0);
+        atomic64_set(&node->idle_pstate_total_secs, 0);
+        atomic64_set(&node->power_cap_mw, 0);
         node->live = true;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     }
@@ -1893,6 +1926,40 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
     }
 #endif
     return minor;
+}
+
+void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transitions,
+                                        u64 idle_secs, u32 power_cap_mw)
+{
+    unsigned long flags;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live && nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id) {
+            atomic_set(&nv_rs_rmapi_gpu_nodes[i].idle_pstate_mode, idle_mode ? 1 : 0);
+            atomic64_set(&nv_rs_rmapi_gpu_nodes[i].idle_pstate_transitions, (s64)transitions);
+            atomic64_set(&nv_rs_rmapi_gpu_nodes[i].idle_pstate_total_secs, (s64)idle_secs);
+            atomic64_set(&nv_rs_rmapi_gpu_nodes[i].power_cap_mw, (s64)power_cap_mw);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+}
+
+void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw)
+{
+    unsigned long flags;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live && nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id) {
+            atomic64_set(&nv_rs_rmapi_gpu_nodes[i].power_cap_mw, (s64)power_cap_mw);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
 int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,

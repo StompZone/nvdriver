@@ -729,4 +729,43 @@ mod tests {
         // Full 300 W TDP restores unthrottled target NDIV.
         assert_eq!(gov.tick(300_000, 172, None), 172);
     }
+
+    #[test]
+    fn power_cap_governor_multi_gpu_4x_convergence_and_floor_clamping() {
+        // Simulate 4 independent V100 SXM2 GPUs under sustained GEMM load with distinct
+        // power caps (150 W, 200 W, 250 W, 300 W) and linear power-vs-NDIV plant model.
+        let caps_mw = [150_000u32, 200_000, 250_000, 300_000];
+        let mut govs = [
+            PowerCapGovernor::new(300_000, 74, 172),
+            PowerCapGovernor::new(300_000, 74, 172),
+            PowerCapGovernor::new(300_000, 74, 172),
+            PowerCapGovernor::new(300_000, 74, 172),
+        ];
+        let mut ndivs = [172u16; 4];
+
+        for _tick in 0..80 {
+            for i in 0..4 {
+                // Synthetic load power: 80 W base + 2.24 W per NDIV above 74 (299.52 W at 172).
+                let simulated_mw = 80_000u32 + u32::from(ndivs[i].saturating_sub(74)) * 2_240;
+                ndivs[i] = govs[i].tick(caps_mw[i], 172, Some(simulated_mw));
+                assert!(ndivs[i] >= 74 && ndivs[i] <= 172);
+            }
+        }
+        // Strict monotonic ordering across independent GPUs and steady-state within cap.
+        assert!(ndivs[0] < ndivs[1] && ndivs[1] < ndivs[2] && ndivs[2] < ndivs[3]);
+        assert_eq!(ndivs[3], 172);
+        for i in 0..4 {
+            let steady_mw = 80_000u32 + u32::from(ndivs[i].saturating_sub(74)) * 2_240;
+            assert!(
+                steady_mw <= caps_mw[i] + 5_000,
+                "gpu {i} steady power {steady_mw} mW exceeded cap {} mW",
+                caps_mw[i]
+            );
+        }
+
+        // Removing power cap (limit_mw = 0) restores full target NDIV immediately.
+        for i in 0..4 {
+            assert_eq!(govs[i].tick(0, 172, Some(280_000)), 172);
+        }
+    }
 }
