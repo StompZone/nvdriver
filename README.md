@@ -66,6 +66,8 @@ For the full **43-chip architecture matrix**, **verified workload parity table**
 
 ## Quick Start
 
+> **New to building Linux kernel drivers?** Follow the step-by-step, distro-by-distro guide (Ubuntu/Debian, Arch/CachyOS, Fedora, NixOS, Secure Boot, troubleshooting & rollback) in **[docs/INSTALL.md](docs/INSTALL.md)**.
+
 ### Prerequisites
 - Linux `x86_64` or `arm64` (`aarch64`) with kernel headers (`/lib/modules/$(uname -r)/build`)
 - Rust toolchain with `x86_64-unknown-none` (or `aarch64-unknown-none` for ARM64/SBCs) target
@@ -162,6 +164,7 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 
 ## Documentation & Deep Dives
 
+- **[docs/INSTALL.md](docs/INSTALL.md)** — Beginner-friendly distro-by-distro installation, Secure Boot, troubleshooting, and rollback guide.
 - **[docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md)** — Full 43-GPU architecture matrix, verified workload & digest parity table, and complete NVIDIA artificial-restrictions unlock reference.
 - **[docs/blog-nvidia-artificial-restrictions.md](docs/blog-nvidia-artificial-restrictions.md)** — Deep-dive write-up on the software locks discovered in NVIDIA's closed driver.
 - **[reports/nvidia-580-artificial-restrictions-rea.md](reports/nvidia-580-artificial-restrictions-rea.md)** — Full reverse-engineering notes, disassembly, `.rodata` tables, and struct offsets.
