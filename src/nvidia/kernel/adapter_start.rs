@@ -33,6 +33,14 @@ unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
+    fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_pci_bdf(
+        pci: *mut core::ffi::c_void,
+        domain: *mut u16,
+        bus: *mut u8,
+        dev: *mut u8,
+        func: *mut u8,
+    ) -> bool;
     fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
@@ -1864,7 +1872,7 @@ fn boot_maxwell_pascal_pre_gsp(
     .unwrap_or(16 * 1024 * 1024 * 1024);
     let vram_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(
         raw_vram_bytes,
-        unsafe { nv_rs_vram_limit_mb() },
+        effective_vram_limit_mb(pci),
     );
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
     let req_gen = unsafe { nv_rs_force_pcie_gen() };
@@ -1989,6 +1997,30 @@ fn boot_maxwell_pascal_pre_gsp(
         Ok(())
     } else {
         Err(-95)
+    }
+}
+
+/// Resolves the effective opt-in downward VRAM ceiling (MiB) for `pci`, honoring
+/// per-BDF `vram_limit_mb_map` overrides over the global `vram_limit_mb` (#174).
+/// Kept `#[inline(never)]` so the 256-byte map buffer stays out of caller frames.
+#[inline(never)]
+pub(crate) fn effective_vram_limit_mb(pci: *mut core::ffi::c_void) -> u32 {
+    let global = unsafe { nv_rs_vram_limit_mb() };
+    let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+    let map_len =
+        unsafe { nv_rs_vram_limit_mb_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
+    if map_len == 0 {
+        return global;
+    }
+    let mut dom = 0u16;
+    let mut bus = 0u8;
+    let mut dev = 0u8;
+    let mut func = 0u8;
+    if unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
+        let slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
+        nv_rs_core::mmu::vram::effective_vram_limit_mb_for_bdf(global, slice, dom, bus, dev, func)
+    } else {
+        global
     }
 }
 

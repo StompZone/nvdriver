@@ -1856,12 +1856,16 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             }
             let _ = nv_rs_pci_bus_master(pci, true);
         }
-        let fb_size = boot_id
+        let raw_fb_size = boot_id
             .arch_family()
             .and_then(|fam| {
                 nv_rs_core::mmu::vram::read_vram_bytes_for_family(fam, |reg| guard.read(reg).ok())
             })
             .unwrap_or(GSP_DEFAULT_FB_SIZE);
+        let fb_size = nv_rs_core::mmu::vram::clamp_vram_bytes(
+            raw_fb_size,
+            crate::adapter_start::effective_vram_limit_mb(pci),
+        );
         let state = ws.as_mut();
         let payload = payload_boot_dma(state)?;
         let cfg = GspBootConfig {

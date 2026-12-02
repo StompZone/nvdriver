@@ -3330,3 +3330,95 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         Some(gb203_id)
     );
 }
+
+#[test]
+fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
+    use crate::mmu::vram::clamp_vram_bytes;
+    use crate::rmapi::memory::VideoRegion;
+
+    // Unlocked CMP 170HX (64 GiB detected) clamped safely to 40 GiB (40960 MiB) (#174).
+    let detected = 64u64 << 30;
+    let clamped = clamp_vram_bytes(detected, 40_960);
+    assert_eq!(clamped, 40u64 << 30);
+
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    let f = gpu.facts.as_mut().unwrap();
+    f.bars = Some(PciBars {
+        bar0: 0,
+        bar0_size: 16 << 20,
+        bar1: 0,
+        bar1_size: 256 << 20,
+        bar2: 0,
+        bar2_size: 32 << 20,
+    });
+    // Reserve the standard 512 MiB top window below the clamped 40 GiB ceiling.
+    let usable_video_bytes = clamped - 0x2000_0000;
+    f.video = Some(VideoRegion {
+        base: 0,
+        last: usable_video_bytes - 1,
+    });
+    assert_eq!(node.gpus.add(gpu), Ok(0));
+    node.gpus.open(0).unwrap();
+
+    let who = caller(0x7001, true, 1);
+    let h_root = root(&mut node, &who);
+    let (st_dev, h_dev) = alloc(&mut node, &who, h_root, 0x80, &device_block(h_root));
+    assert_eq!(st_dev, status::OK.0);
+    let (st_sub, h_sub) = alloc(&mut node, &who, h_dev, 0x2080, &[0u8; 4]);
+    assert_eq!(st_sub, status::OK.0);
+
+    // 1. NVOS32_FUNCTION_INFO (0x4a, func=5) must report exact clamped usable video region.
+    let mut vid = [0u8; 0xb8];
+    vid[0..4].copy_from_slice(&h_root.to_le_bytes());
+    vid[4..8].copy_from_slice(&h_dev.to_le_bytes());
+    vid[8..12].copy_from_slice(&5u32.to_le_bytes());
+    let vid_call = Call {
+        caller: who,
+        escape: escape::RM_VID_HEAP_CONTROL,
+        control_node: true,
+    };
+    let (rc, out) = escape_call(&mut node, &vid_call, &vid, &mut Vec::new());
+    assert_eq!((rc, word(&out, 0x14)), (0, status::OK.0));
+    let largest = u64::from_le_bytes(out[0x30..0x38].try_into().unwrap());
+    let free = u64::from_le_bytes(out[0x38..0x40].try_into().unwrap());
+    let total = u64::from_le_bytes(out[0x40..0x48].try_into().unwrap());
+    assert_eq!(total, usable_video_bytes);
+    assert_eq!(free, usable_video_bytes);
+    assert_eq!(largest, usable_video_bytes);
+
+    // 2. NV2080_CTRL_CMD_FB_GET_INFO_V2 (0x2080_1303) must agree on RAM_SIZE (0x08),
+    //    HEAP_SIZE (0x09), and HEAP_FREE (0x16) derived from the same clamped video region.
+    let mut fb = std::vec![0u8; 1028];
+    fb[0..4].copy_from_slice(&3u32.to_le_bytes());
+    for (i, idx) in [0x08u32, 0x09, 0x16].into_iter().enumerate() {
+        fb[4 + i * 8..8 + i * 8].copy_from_slice(&idx.to_le_bytes());
+    }
+    let mut ctrl = [0u8; 0x20];
+    ctrl[0..4].copy_from_slice(&h_root.to_le_bytes());
+    ctrl[4..8].copy_from_slice(&h_sub.to_le_bytes());
+    ctrl[8..12].copy_from_slice(&0x2080_1303u32.to_le_bytes());
+    ctrl[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    ctrl[24..28].copy_from_slice(&(fb.len() as u32).to_le_bytes());
+    let ctrl_call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let (rc, out) = escape_call(&mut node, &ctrl_call, &ctrl, &mut fb);
+    assert_eq!((rc, word(&out, 28)), (0, status::OK.0));
+    let expected_ram_kib = (clamped >> 10) as u32;
+    let expected_heap_kib = expected_ram_kib.saturating_sub(0x4_4780);
+    assert_eq!(
+        u32::from_le_bytes(fb[8..12].try_into().unwrap()),
+        expected_ram_kib
+    );
+    assert_eq!(
+        u32::from_le_bytes(fb[16..20].try_into().unwrap()),
+        expected_heap_kib
+    );
+    assert_eq!(
+        u32::from_le_bytes(fb[24..28].try_into().unwrap()),
+        expected_heap_kib
+    );
+}

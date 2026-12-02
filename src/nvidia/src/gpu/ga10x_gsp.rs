@@ -1496,4 +1496,36 @@ mod tests {
         // Without per-subcontext header support, keep the raw base size.
         assert_eq!(main_ctx_buffer_size(0x9_d800, 64, false), 0x9_d800);
     }
+
+    #[test]
+    fn unlocked_cmp_and_high_vram_fb_layouts_and_client_clamp_keep_wpr2_intact() {
+        // Verify 12 GiB, 22 GiB, 40 GiB, 64 GiB, and 80 GiB layouts scale cleanly (#174).
+        for (mb, has_frts) in [
+            (12_288u32, true),  // 12 GiB (e.g. RTX 3060 / CMP)
+            (22_528u32, true),  // 22 GiB modded RTX 2080 Ti
+            (40_960u32, false), // 40 GiB GA100 / CMP 170HX 10GB unlocked
+            (65_536u32, false), // 64 GiB GA100 / CMP 170HX 8GB unlocked
+            (81_920u32, false), // 80 GiB A100 / CMP 170HX
+        ] {
+            let mut layout = fb_layout_for_family(mb, 1, has_frts).unwrap();
+            assert_eq!(layout.fb_size, u64::from(mb) << 20);
+            assert_eq!(layout.frts_size, if has_frts { 0x10_0000 } else { 0 });
+            layout.place_wpr2(64 << 10, 64 << 20).unwrap();
+            assert!(layout.wpr2_addr < layout.fb_size);
+            assert!(layout.wpr2_addr + layout.wpr2_size <= layout.fb_size);
+            assert!(layout.heap_size >= (128 << 20));
+        }
+
+        // Verify clamping a 64 GiB CMP 170HX down to 40 GiB (40960 MiB) keeps WPR2 at
+        // physical 64 GiB top-of-VRAM while restricting client_last to 40 GiB.
+        let mut phys = fb_layout_for_family(65_536, 1, false).unwrap();
+        phys.place_wpr2(64 << 10, 64 << 20).unwrap();
+        let heap_base = 0x20_0000u64;
+        let natural_last = phys.nonwpr_addr - 1;
+        let clamped_last =
+            crate::mmu::vram::clamp_client_heap_last(heap_base, natural_last, 40_960);
+        assert_eq!(clamped_last, heap_base + (40_960u64 << 20) - 1);
+        assert!(clamped_last < phys.nonwpr_addr);
+        assert!(phys.wpr2_addr > (60u64 << 30));
+    }
 }

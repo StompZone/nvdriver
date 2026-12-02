@@ -54,7 +54,6 @@ unsafe extern "C" {
     fn nv_rs_ga10x_fill_acpi_sysinfo(pci: *mut c_void, sysinfo: *mut u8, len: u32);
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_force_pcie_gen() -> u32;
-    fn nv_rs_vram_limit_mb() -> u32;
 }
 
 /// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
@@ -1663,17 +1662,15 @@ impl Ga10xGsp {
                 .map(|bytes| (bytes >> 20) as u32)
                 .unwrap_or(0)
         };
-        let vram_lim = unsafe { nv_rs_vram_limit_mb() };
-        let fb_mb = (nv_rs_core::mmu::vram::clamp_vram_bytes(
-            u64::from(raw_fb_mb) << 20,
-            vram_lim,
-        ) >> 20) as u32;
+        // Keep WPR2 / FRTS / VGA workspace anchored at the real physical top-of-VRAM (`raw_fb_mb`);
+        // any opt-in `vram_limit_mb` / `vram_limit_mb_map` ceiling is applied strictly to the
+        // client heap (`Ga10xMem::init::client_last`, #174) so GSP-RM's top-of-VRAM layout stays intact.
         let has_frts =
             !self.is_fmc_boot() && self.fw_family != GspFirmwareChipFamily::Ga100;
-        self.layout = fw::fb_layout_for_family(fb_mb, self.rd(0x62_5f04), has_frts).map_err(|e| {
+        self.layout = fw::fb_layout_for_family(raw_fb_mb, self.rd(0x62_5f04), has_frts).map_err(|e| {
             self.error(
                 b"usable FB size register\0",
-                u64::from(fb_mb),
+                u64::from(raw_fb_mb),
                 0,
                 0,
                 0,

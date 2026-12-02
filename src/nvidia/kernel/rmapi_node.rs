@@ -673,7 +673,11 @@ pub(crate) unsafe fn activate_runtime(
         if gpu_id == u32::MAX {
             return;
         }
-        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(vram_usable);
+        let clamped_vram = nv_rs_core::mmu::vram::clamp_vram_bytes(
+            vram_usable,
+            crate::adapter_start::effective_vram_limit_mb(pci),
+        );
+        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(clamped_vram);
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
@@ -685,7 +689,7 @@ pub(crate) unsafe fn activate_runtime(
             pci,
             main_ctx_size,
             bar1_base,
-            vram_usable,
+            clamped_vram,
             golden,
             &node.classes.channels,
         );

@@ -34,6 +34,13 @@ pub struct ChipTuple {
 /// 1107 MHz HBM2 overclocking without mining-only driver locks.
 pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
     Product {
+        device: 0x15c2,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 100-100 (GP100 Unlocked)",
+        route: Route::Proprietary,
+    },
+    Product {
         device: 0x1db8,
         subvendor: None,
         subdevice: None,
@@ -45,6 +52,20 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         subvendor: None,
         subdevice: None,
         name: "NVIDIA CMP 170HX (GA100 Unlocked)",
+        route: Route::BothGsp,
+    },
+    Product {
+        device: 0x20c2,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 170HX 8GB (GA100 Unlocked)",
+        route: Route::BothGsp,
+    },
+    Product {
+        device: 0x2082,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 170HX 10GB (GA100 Unlocked)",
         route: Route::BothGsp,
     },
     Product {
@@ -460,7 +481,8 @@ mod tests {
     #[test]
     fn cmp_mining_cards_admitted_and_named() {
         for device in [
-            0x1db8u16, 0x20b9u16, 0x1e09u16, 0x220du16, 0x220au16, 0x1f0bu16, 0x1f0cu16,
+            0x15c2u16, 0x1db8u16, 0x20b9u16, 0x20c2u16, 0x2082u16, 0x1e09u16, 0x220du16, 0x220au16,
+            0x1f0bu16, 0x1f0cu16,
         ] {
             assert!(
                 pci_admitted(3, 2, 0x10de, device, 0x10de, 0),
@@ -472,8 +494,20 @@ mod tests {
             );
         }
         assert_eq!(
+            product(0x15c2, 0, 0).map(|p| p.name),
+            Some("NVIDIA CMP 100-100 (GP100 Unlocked)")
+        );
+        assert_eq!(
             product(0x20b9, 0, 0).map(|p| p.name),
             Some("NVIDIA CMP 170HX (GA100 Unlocked)")
+        );
+        assert_eq!(
+            product(0x20c2, 0, 0).map(|p| p.name),
+            Some("NVIDIA CMP 170HX 8GB (GA100 Unlocked)")
+        );
+        assert_eq!(
+            product(0x2082, 0, 0).map(|p| p.name),
+            Some("NVIDIA CMP 170HX 10GB (GA100 Unlocked)")
         );
     }
 }
